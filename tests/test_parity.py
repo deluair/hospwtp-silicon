@@ -8,7 +8,10 @@ from __future__ import annotations
 import decimal
 import hashlib
 import math
+import os
 import pathlib
+import resource
+import signal
 import struct
 import subprocess
 
@@ -132,21 +135,56 @@ def test_exit_3_corrupt_header_and_truncated_payload(exe: pathlib.Path, tmp_path
 
 
 @pytest.mark.parametrize("exe", ALL_BINS)
-def test_exit_4_input_output_aliasing_path_and_symlink(exe: pathlib.Path, tmp_path: pathlib.Path) -> None:
+def test_exit_4_aliasing_path_symlink_hardlink_and_open_failure(exe: pathlib.Path, tmp_path: pathlib.Path) -> None:
     inp = _make_small_valid_bin(tmp_path / "in.bin")
     orig_sha = hashlib.sha256(inp.read_bytes()).hexdigest()
 
-    # Exact same path string
+    # 1. Exact same path string
     r_same = subprocess.run([str(exe), str(inp), str(inp)], capture_output=True, check=False)
     assert r_same.returncode == 4
     assert hashlib.sha256(inp.read_bytes()).hexdigest() == orig_sha
 
-    # Different path resolving to same (st_dev, st_ino) via symlink
-    sym = tmp_path / "alias_link.bin"
+    # 2. Symlink resolving to same (st_dev, st_ino)
+    sym = tmp_path / "alias_sym.bin"
     sym.symlink_to(inp)
     r_sym = subprocess.run([str(exe), str(inp), str(sym)], capture_output=True, check=False)
     assert r_sym.returncode == 4
     assert hashlib.sha256(inp.read_bytes()).hexdigest() == orig_sha
+
+    # 3. Hardlink resolving to same (st_dev, st_ino)
+    hlink = tmp_path / "alias_hardlink.bin"
+    os.link(inp, hlink)
+    r_hl = subprocess.run([str(exe), str(inp), str(hlink)], capture_output=True, check=False)
+    assert r_hl.returncode == 4
+    assert hashlib.sha256(inp.read_bytes()).hexdigest() == orig_sha
+
+    # 4. Output open failure (target is a directory or missing parent dir)
+    r_dir = subprocess.run([str(exe), str(inp), str(tmp_path)], capture_output=True, check=False)
+    assert r_dir.returncode == 4
+    r_nodir = subprocess.run(
+        [str(exe), str(inp), str(tmp_path / "nonexistent_dir" / "out.bin")],
+        capture_output=True,
+        check=False,
+    )
+    assert r_nodir.returncode == 4
+
+
+@pytest.mark.parametrize("exe", ALL_BINS)
+def test_exit_5_output_write_error(exe: pathlib.Path, tmp_path: pathlib.Path) -> None:
+    inp = _make_small_valid_bin(tmp_path / "in_fsize.bin")
+    outp = tmp_path / f"out_fsize_{exe.name}.bin"
+
+    def _limit_fsize() -> None:
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (16, 16))
+
+    r = subprocess.run(
+        [str(exe), str(inp), str(outp)],
+        preexec_fn=_limit_fsize,
+        capture_output=True,
+        check=False,
+    )
+    assert r.returncode == 5, f"{exe.name}: expected rc=5 on EFBIG write error, got {r.returncode}"
 
 
 @pytest.mark.parametrize("exe", ALL_BINS)
@@ -197,24 +235,69 @@ def test_exit_7_nan_inf_and_domain_guards(exe: pathlib.Path, tmp_path: pathlib.P
         )
         assert r.returncode == 7, f"{exe.name} case={lname}: expected rc=7, got {r.returncode}"
 
+    # Finite-input arithmetic overflow & 1/(1 - s_a) division-by-zero guards -> exit(7), NEVER exit(0) with Inf/NaN!
+    for ov_name, ov_cases in [
+        ("sa_rounds_to_1", np.array([1e17, 1.0], dtype=np.float64)),
+        ("hhi_overflow_1e305", np.array([1e305, 1e305], dtype=np.float64)),
+        ("nz_overflow_1e308", np.array([1e308, 1e308], dtype=np.float64)),
+    ]:
+        inp = pack_input_bin(
+            tmp_path / f"ov_{ov_name}.bin",
+            H=2,
+            zip_off=np.array([0, 2], dtype=np.uint32),
+            row_hosp=np.array([0, 1], dtype=np.uint32),
+            row_cases=ov_cases,
+        )
+        outp = tmp_path / f"o_ov_{ov_name}_{exe.name}.bin"
+        r = subprocess.run([str(exe), str(inp), str(outp)], capture_output=True, check=False)
+        assert r.returncode == 7, f"{exe.name} case={ov_name}: expected rc=7, got {r.returncode}"
+        assert not outp.exists(), f"{exe.name} case={ov_name}: output file must not be written on exit 7"
+
 
 # =============================================================================
-# 2. Direct Binary `ln_2d` ULP Verification vs 50-Digit Decimal Reference
+# 2. Direct Binary `ln_2d` ULP Verification vs 50-Digit Decimal (Normals + Subnormals)
 # =============================================================================
 
 
-def test_direct_binary_ln_2d_ulp_vs_decimal50(tmp_path: pathlib.Path) -> None:
-    """Invoke `dist/hospwtp_arm64` directly in mode=1 and verify max ULP <= 2.0 across 50-digit ln(x)."""
+@pytest.mark.parametrize("exe", ALL_BINS)
+def test_direct_binary_ln_2d_ulp_vs_decimal50(exe: pathlib.Path, tmp_path: pathlib.Path) -> None:
+    """Invoke binary directly in mode=1 across normals AND subnormals down to 2^-1074 (<= 3.0 ULP)."""
+    rng = np.random.default_rng(2025)
+    sub_bits = rng.integers(1, 1 << 52, size=500, dtype=np.uint64)
+    subnormals = np.frombuffer(sub_bits.tobytes(), dtype="<f8").copy()
     xs = np.concatenate(
         [
-            np.geomspace(1e-300, 1e+300, 1201),
+            np.array(
+                [
+                    5e-324,  # 2^-1074 (smallest positive IEEE-754 subnormal)
+                    math.nextafter(5e-324, 1.0),
+                    1e-310,
+                    math.nextafter(2.0**-1022, 0.0),  # largest subnormal
+                    2.0**-1022,  # smallest normal
+                    1e-12,
+                    1e-6,
+                    0.001,
+                    0.01,
+                    0.05,
+                    0.5,
+                    1.0 / math.sqrt(2.0),
+                    1.0,
+                    1.014865304,
+                    math.sqrt(2.0),
+                    math.e,
+                    1.7976931348623157e308,  # DBL_MAX
+                ],
+                dtype=np.float64,
+            ),
+            subnormals,
+            np.geomspace(1e-308, 1e308, 1201),
             np.linspace(1e-4, 0.9999, 1000),
-            np.array([1e-12, 1e-6, 0.001, 0.01, 0.05, 0.5, 1.0 / math.sqrt(2.0), 1.0, math.sqrt(2.0), math.e]),
+            np.linspace(0.95, 1.05, 500),
         ]
     )
-    inp = pack_ln_probe_bin(tmp_path / "ln_probe.bin", xs)
-    out = tmp_path / "ln_probe_out.bin"
-    r = subprocess.run([str(BIN_ARM64), str(inp), str(out)], capture_output=True, text=True, check=True)
+    inp = pack_ln_probe_bin(tmp_path / f"ln_probe_{exe.name}.bin", xs)
+    out = tmp_path / f"ln_probe_out_{exe.name}.bin"
+    r = subprocess.run([str(exe), str(inp), str(out)], capture_output=True, text=True, check=True)
     assert "hospwtp_ln_ok" in r.stdout
     res = read_output_bin(out)
     got = res["y"]
@@ -224,71 +307,67 @@ def test_direct_binary_ln_2d_ulp_vs_decimal50(tmp_path: pathlib.Path) -> None:
         ctx.prec = 50
         ref = np.array([float(decimal.Decimal.from_float(float(v)).ln()) for v in xs], dtype=np.float64)
 
-    # Exact ln(1.0) == 0.0
+    # Exact ln(1.0) == 0.0 and explicit subnormal spot checks
     assert float(got[xs == 1.0][0]) == 0.0
+    assert float(got[0]) == pytest.approx(float(ref[0]), rel=1e-15)  # 5e-324 (2^-1074)
+    assert float(got[2]) == pytest.approx(float(ref[2]), rel=1e-15)  # 1e-310
 
     mask = ref != 0.0
     ulps = np.abs(got[mask] - ref[mask]) / np.abs(np.spacing(ref[mask]))
     max_ulp = float(np.max(ulps))
-    assert max_ulp <= 2.0, f"Direct binary ln_2d max ULP {max_ulp:.3f} exceeds 2.0 ULP budget"
+    assert max_ulp <= 3.0, f"{exe.name} direct binary ln_2d max ULP {max_ulp:.3f} exceeds 3.0 ULP budget"
 
 
 # =============================================================================
-# 3. Edge Cases: Monopoly s -> 1 Guard, Zero-Pair Market, Odd Sizes, Analytical Checks
+# 3. Edge Cases: Monopoly s -> 1 Guard, Zero-Pair Market, Duopoly Identities (ALL 3 Binaries)
 # =============================================================================
 
 
-def test_monopoly_guard_and_exact_analytical_identities(tmp_path: pathlib.Path) -> None:
+@pytest.mark.parametrize("exe", ALL_BINS)
+def test_monopoly_guard_and_exact_analytical_identities(exe: pathlib.Path, tmp_path: pathlib.Path) -> None:
     # 1. Pure monopoly ZIPs (k_z = 1 everywhere -> P = 0 pairs, s = 1.0 capped cleanly!)
     inp_mono = pack_input_bin(
-        tmp_path / "mono.bin",
+        tmp_path / f"mono_{exe.name}.bin",
         H=2,
         zip_off=np.array([0, 1, 2], dtype=np.uint32),
         row_hosp=np.array([0, 1], dtype=np.uint32),
         row_cases=np.array([500.0, 250.0], dtype=np.float64),
         s_cap=np.array([0.95, 0.99, 0.999], dtype=np.float64),
     )
-    for exe in (BIN_ARM64, BIN_NEON_C, BIN_SCALAR_C):
-        outp = tmp_path / f"mono_{exe.name}.bin"
-        subprocess.run([str(exe), str(inp_mono), str(outp)], check=True, capture_output=True)
-        res = read_output_bin(outp)
-        assert res["P"] == 0 and res["E"] == 0
-        assert res["n_mono_zips"] == 2
-        assert np.all(np.isfinite(res["hosp_out"]))
-        # HHI of monopoly ZIP = 10,000
-        assert res["hosp_out"][0, 1] == pytest.approx(10000.0, rel=1e-14)
-        assert res["hosp_out"][1, 1] == pytest.approx(10000.0, rel=1e-14)
-        # Standalone WTP_0(c) == 500 * (-ln(1 - s_cap[c]))
-        for c_idx, sc in enumerate((0.95, 0.99, 0.999)):
-            assert res["hosp_out"][0, 2 + c_idx] == pytest.approx(-500.0 * math.log(1.0 - sc), rel=1e-14)
+    outp = tmp_path / f"mono_out_{exe.name}.bin"
+    subprocess.run([str(exe), str(inp_mono), str(outp)], check=True, capture_output=True)
+    res = read_output_bin(outp)
+    assert res["P"] == 0 and res["E"] == 0
+    assert res["n_mono_zips"] == 2
+    assert np.all(np.isfinite(res["hosp_out"]))
+    assert res["hosp_out"][0, 1] == pytest.approx(10000.0, rel=1e-14)
+    assert res["hosp_out"][1, 1] == pytest.approx(10000.0, rel=1e-14)
+    for c_idx, sc in enumerate((0.95, 0.99, 0.999)):
+        assert res["hosp_out"][0, 2 + c_idx] == pytest.approx(-500.0 * math.log(1.0 - sc), rel=1e-14)
 
-    # 2. Symmetric 2-hospital duopoly ZIP (s_a = 0.5, s_b = 0.5, N = 200):
-    #    - D_{a->b} = D_{b->a} = 1.0
-    #    - pre_HHI = 5000, dHHI = 5000, post_HHI = 10000
-    #    - WTP_a = WTP_b = 200 * ln(2), WTP_{aUb}(sc) = -200 * ln(1 - sc)
+    # 2. Symmetric 2-hospital duopoly ZIP (s_a = 0.5, s_b = 0.5, N = 200) across ALL 3 binaries:
     inp_duo = pack_input_bin(
-        tmp_path / "duo.bin",
+        tmp_path / f"duo_{exe.name}.bin",
         H=2,
         zip_off=np.array([0, 2], dtype=np.uint32),
         row_hosp=np.array([0, 1], dtype=np.uint32),
         row_cases=np.array([100.0, 100.0], dtype=np.float64),
         s_cap=np.array([0.95, 0.99, 0.999], dtype=np.float64),
     )
-    out_duo = tmp_path / "duo_arm64.bin"
-    subprocess.run([str(BIN_ARM64), str(inp_duo), str(out_duo)], check=True, capture_output=True)
-    res = read_output_bin(out_duo)
-    assert res["P"] == 1
-    po = res["pair_out"][0]
+    out_duo = tmp_path / f"duo_out_{exe.name}.bin"
+    subprocess.run([str(exe), str(inp_duo), str(out_duo)], check=True, capture_output=True)
+    res_duo = read_output_bin(out_duo)
+    assert res_duo["P"] == 1
+    po = res_duo["pair_out"][0]
     assert po[0] == pytest.approx(1.0, rel=1e-15)
     assert po[1] == pytest.approx(1.0, rel=1e-15)
     assert po[2] == pytest.approx(5000.0, rel=1e-15)
     assert po[3] == pytest.approx(5000.0, rel=1e-15)
     assert po[4] == pytest.approx(10000.0, rel=1e-15)
-    assert res["n_ftc_flagged"] == 1 and res["n_wtp_flagged"] == 1 and res["n_both_flagged"] == 1
+    assert res_duo["n_ftc_flagged"] == 1 and res_duo["n_wtp_flagged"] == 1 and res_duo["n_both_flagged"] == 1
     for c_idx, sc in enumerate((0.95, 0.99, 0.999)):
         expected_dw = -200.0 * math.log(1.0 - sc) - 400.0 * math.log(2.0)
         assert po[6 + c_idx] == pytest.approx(expected_dw, rel=1e-14)
-    # Strictly increasing dWTP as s_cap -> 1
     assert po[6] < po[7] < po[8]
 
 

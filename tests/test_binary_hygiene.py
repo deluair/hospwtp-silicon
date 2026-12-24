@@ -1,11 +1,12 @@
 """Strict Mach-O binary hygiene, disassembly reg-31/NaN/x18 safety, manifest SHA-256,
-LF consistency, and zero-personal-path/email/machine leak checks for hospwtp-silicon.
+LF consistency, and zero-personal-path/email/workflow leak checks for hospwtp-silicon.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -15,9 +16,14 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 BIN = ROOT / "dist" / "hospwtp_arm64"
 
 TEXT_EXTS = {".py", ".c", ".h", ".md", ".toml", ".json", ".sh"}
+# Generic path, personal email, and secret-path regexes written with character classes
+# so this test file scans itself cleanly with ZERO self-exemptions and ZERO private hostnames.
 LEAK_RE = re.compile(
-    r"/Users/[A-Za-z0-9_.-]+|/Volumes/[A-Za-z0-9_.-]+|@gmail\.com|"
-    r"\bdulalm[45]\b|\bmacmini\b|\bagentbox[23]?\b|\$HOME/dotfiles|~/dotfiles"
+    r"[/]Users/[A-Za-z0-9_.-]+|"
+    r"[/]Volumes/[A-Za-z0-9_.-]+|"
+    r"[/]home/[A-Za-z0-9_.-]+|"
+    r"[A-Za-z0-9._%+-]+[@](?:gmail|yahoo|outlook|hotmail)\.com|"
+    r"[~]/\.(?:ssh|aws|config/gcloud)\b"
 )
 
 
@@ -65,6 +71,7 @@ def test_disassembly_neon_reg31_nan_and_x18_safety() -> None:
         "fmla.2d",
         "sub.2d",
         "sshr.2d",
+        "cmeq.2d",
         "scvtf.2d",
         "zip1.2d",
         "zip2.2d",
@@ -115,7 +122,12 @@ def test_pinned_manifest_hashes_and_lf_readonly() -> None:
     assert res.returncode == 0, f"fetch_data.py --verify failed: {res.stderr}"
 
     manifest = json.loads((ROOT / "data" / "manifest.json").read_text(encoding="utf-8"))
-    assert len(manifest["files"]) >= 4
+    assert set(manifest["files"].keys()) == {
+        "data/raw/Hospital_Service_Area_2025.csv.gz",
+        "data/raw/Hospital_General_Information_2.csv.gz",
+        "data/cms_hospitals_2026.csv",
+        "data/cms_hsaf_2025_acute.csv",
+    }
     src = manifest["sources"]["cms_hsaf_2025"]
     assert src["n_hospitals"] == 4245
     assert src["n_zips"] == 28959
@@ -131,43 +143,81 @@ def test_pinned_manifest_hashes_and_lf_readonly() -> None:
             assert b"\r" not in raw, f"CRLF detected in {rel_path}"
 
 
-def test_fetch_data_fails_closed_on_corrupt_manifest(tmp_path: pathlib.Path) -> None:
+def test_fetch_data_fails_closed_on_tampered_manifest_and_conflicting_flags(tmp_path: pathlib.Path) -> None:
+    real_manifest = json.loads((ROOT / "data" / "manifest.json").read_text(encoding="utf-8"))
+
+    # Case 1: empty files dict
+    m_empty = tmp_path / "empty_manifest.json"
+    m_empty.write_text('{"schema_version": 1, "files": {}}', encoding="utf-8")
+
+    # Case 2: swapped required CSV pin with README.md (even with matching README SHA-256!)
+    m_swapped = tmp_path / "swapped_manifest.json"
+    swapped = json.loads(json.dumps(real_manifest))
+    del swapped["files"]["data/cms_hsaf_2025_acute.csv"]
+    readme_raw = (ROOT / "README.md").read_bytes()
+    swapped["files"]["README.md"] = {
+        "bytes": len(readme_raw),
+        "sha256": hashlib.sha256(readme_raw).hexdigest(),
+    }
+    m_swapped.write_text(json.dumps(swapped) + "\n", encoding="utf-8")
+
+    # Case 3: missing provenance metadata (`sources` removed)
+    m_nosrc = tmp_path / "nosrc_manifest.json"
+    nosrc = json.loads(json.dumps(real_manifest))
+    del nosrc["sources"]
+    m_nosrc.write_text(json.dumps(nosrc) + "\n", encoding="utf-8")
+
+    # Case 4: corrupted uncompressed_sha256
+    m_baduncomp = tmp_path / "baduncomp_manifest.json"
+    baduncomp = json.loads(json.dumps(real_manifest))
+    baduncomp["sources"]["cms_hsaf_2025"]["uncompressed_sha256"] = "0" * 64
+    m_baduncomp.write_text(json.dumps(baduncomp) + "\n", encoding="utf-8")
+
     code = (
         "import pathlib, sys\n"
         f"sys.path.insert(0, {str(ROOT)!r})\n"
         "import scripts.fetch_data as fd\n"
-        f"p = pathlib.Path({str(tmp_path / 'empty_manifest.json')!r})\n"
-        "p.write_text('{\"files\": {}}', encoding='utf-8')\n"
-        "fd.MANIFEST_PATH = p\n"
-        "assert fd.verify_manifest() == 1\n"
-        f"fd.MANIFEST_PATH = pathlib.Path({str(tmp_path / 'missing.json')!r})\n"
-        "assert fd.verify_manifest() == 1\n"
+        f"for p in {[str(m_empty), str(m_swapped), str(m_nosrc), str(m_baduncomp), str(tmp_path / 'missing.json')]!r}:\n"
+        "    fd.MANIFEST_PATH = pathlib.Path(p)\n"
+        "    rc = fd.verify_manifest()\n"
+        "    assert rc == 1, f'Expected rc=1 for {p}, got {rc}'\n"
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
-    assert res.returncode == 0, f"fail-closed check failed: {res.stderr}"
+    assert res.returncode == 0, f"fail-closed manifest checks failed: {res.stderr}"
+
+    # Mutually exclusive CLI flags: combining --verify with --rebuild-local or --refresh MUST fail
+    for combo in (["--verify", "--rebuild-local"], ["--verify", "--refresh"]):
+        r_cli = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "fetch_data.py"), *combo],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_cli.returncode != 0, f"Expected failure for mutually exclusive flags {combo}"
 
 
 def test_zero_personal_leaks_and_zero_github_workflows() -> None:
     workflows_dir = ROOT / ".github" / "workflows"
-    assert not workflows_dir.exists(), ".github/workflows must not exist (CI is strictly local)"
+    assert not workflows_dir.exists(), "GitHub workflows directory must not exist (CI is strictly local)"
 
+    extra_pat = os.environ.get("HOSPWTP_EXTRA_LEAK_REGEX", "").strip()
+    extra_re = re.compile(extra_pat) if extra_pat else None
+
+    # Scan ALL git-tracked text files (including this test file itself — ZERO exemptions!)
+    tracked = subprocess.check_output(["git", "ls-files"], cwd=ROOT, text=True).splitlines()
+    assert not any(rel.startswith(".github/workflows") for rel in tracked), "Tracked workflow file detected"
     leaks: list[str] = []
-    for p in ROOT.rglob("*"):
-        if not p.is_file():
-            continue
-        rel = p.relative_to(ROOT)
-        if any(
-            part in {".git", ".venv", "__pycache__", "build", ".pytest_cache", ".ruff_cache"}
-            for part in rel.parts
-        ):
-            continue
-        if p.suffix not in TEXT_EXTS:
+    for rel_str in tracked:
+        p = ROOT / rel_str
+        if not p.is_file() or p.suffix not in TEXT_EXTS:
             continue
         text = p.read_text(encoding="utf-8", errors="ignore")
         for lineno, line in enumerate(text.splitlines(), start=1):
             m = LEAK_RE.search(line)
             if m:
-                if rel.as_posix() == "tests/test_binary_hygiene.py" and ("LEAK_RE" in line or 'r"' in line):
-                    continue
-                leaks.append(f"{rel}:{lineno}: {m.group(0)}")
-    assert len(leaks) == 0, f"Personal path/email/machine leaks detected: {leaks}"
+                leaks.append(f"{rel_str}:{lineno}: {m.group(0)}")
+            if extra_re is not None:
+                m2 = extra_re.search(line)
+                if m2:
+                    leaks.append(f"{rel_str}:{lineno}: {m2.group(0)}")
+    assert len(leaks) == 0, f"Personal path/email leaks detected: {leaks}"

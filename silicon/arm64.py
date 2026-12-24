@@ -368,6 +368,11 @@ class Arm64Asm:
 
     # ---------------- 16-bit Halfword Loads/Stores (int16_t feat_buf) ----------------
 
+    def ldrh(self, wt: int, rn: int, imm_bytes: int = 0) -> None:
+        """LDRH Wt, [Xn, #imm] (zero-extended 16-bit load into Wt)."""
+        assert imm_bytes >= 0 and imm_bytes % 2 == 0 and (imm_bytes // 2) < 4096
+        self.emit(0x79400000 | ((imm_bytes // 2) << 10) | (_check_reg(rn) << 5) | _check_reg(wt))
+
     def ldrsh(self, xt: int, rn: int, imm_bytes: int = 0) -> None:
         """LDRSH Xt, [Xn, #imm] (sign-extended 16-bit load into 64-bit Xt)."""
         assert imm_bytes >= 0 and imm_bytes % 2 == 0 and (imm_bytes // 2) < 4096
@@ -782,6 +787,10 @@ class Arm64Asm:
         """ORR Vd.16B, Vn.16B, Vm.16B (also MOV Vd.16B, Vn.16B when vn==vm)."""
         self.emit(0x4EA01C00 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
 
+    def bit_v16b(self, vd: int, vn: int, vm: int) -> None:
+        """BIT Vd.16B, Vn.16B, Vm.16B (bitwise insert if true: Vd = (Vn & Vm) | (Vd & ~Vm))."""
+        self.emit(0x6EA01C00 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
     def movi_v16b(self, vd: int, imm8: int) -> None:
         """MOVI Vd.16B, #imm8 (replicate 8-bit immediate across all 16 bytes)."""
         assert 0 <= imm8 <= 255
@@ -896,6 +905,10 @@ class Arm64Asm:
     def scvtf_2d(self, vd: int, vn: int) -> None:
         """SCVTF Vd.2D, Vn.2D (2x signed int64 -> 2x FP64)."""
         self.emit(0x4E61D800 | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def cmeq_2d_zero(self, vd: int, vn: int) -> None:
+        """CMEQ Vd.2D, Vn.2D, #0 (2x 64-bit integer compare equal to zero)."""
+        self.emit(0x4EE09800 | (_check_reg(vn) << 5) | _check_reg(vd))
 
     def fcmgt_2d(self, vd: int, vn: int, vm: int) -> None:
         """FCMGT Vd.2D, Vn.2D, Vm.2D (2x FP64 greater-than mask)."""

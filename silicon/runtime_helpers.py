@@ -2,7 +2,8 @@
 
 All OS interaction uses direct XNU kernel traps (`svc #0x80`):
   - SYS_exit (1), SYS_read (3), SYS_write (4), SYS_open (5), SYS_close (6),
-    SYS_munmap (73), SYS_mmap (197)
+    SYS_munmap (73), SYS_mmap (197), SYS_lseek (199), SYS_ftruncate (201),
+    SYS_fstat64 (339)
 """
 
 from __future__ import annotations
@@ -18,17 +19,21 @@ SYS_CLOSE = 6
 SYS_MUNMAP = 73
 SYS_MMAP = 197
 SYS_LSEEK = 199
+SYS_FTRUNCATE = 201
 SYS_STAT64 = 338
 SYS_FSTAT64 = 339
 
-# mmap & open flags on macOS arm64
+# mmap, open & stat mode flags on macOS arm64
 PROT_READ = 1
 PROT_WRITE = 2
 MAP_PRIVATE = 0x0002
 MAP_ANON = 0x1000
-O_WRONLY_CREAT_TRUNC = 0x601
+O_WRONLY_CREAT = 0x0201
+O_WRONLY_CREAT_TRUNC = 0x0601
 FILE_MODE_644 = 0o644
 SEEK_END = 2
+S_IFMT = 0xF000
+S_IFREG = 0x8000
 
 
 def emit_exit(asm: Arm64Asm, code: int = 0) -> None:
@@ -233,8 +238,11 @@ def emit_print_newline(asm: Arm64Asm, lbl: str | None = None) -> None:
 def emit_open_lseek_mmap_ro_subroutine(asm: Arm64Asm, fn_label: str = "_open_mmap_ro") -> None:
     """Open file O_RDONLY, fstat64 for (st_dev, st_ino), measure size via lseek, and mmap RO.
 
+    Keeps the input fd open (returned in x4) so its (st_dev, st_ino) cannot be recycled
+    before output descriptor verification completes.
+
     Input:  x0 = path_ptr, x1 = min_size
-    Output: x0 = mmap_ptr, x1 = file_size, x2 = st_dev (u32 zero-ext), x3 = st_ino (u64)
+    Output: x0 = mmap_ptr, x1 = file_size, x2 = st_dev (u32 zero-ext), x3 = st_ino (u64), x4 = in_fd
     Preserves x19-x28, FP, LR. Exits with code 2 on open/fstat/lseek/size/mmap failure.
     """
     asm.label(fn_label)
@@ -313,89 +321,71 @@ def emit_open_lseek_mmap_ro_subroutine(asm: Arm64Asm, fn_label: str = "_open_mma
     asm.label(ok_mmap)
     asm.mov(12, 0)  # x12 = mmap_ptr
 
-    # close(fd)
-    asm.mov(0, 10)
-    asm.movz(16, SYS_CLOSE)
-    asm.svc(0x80)
-
     asm.mov(0, 12)
     asm.mov(1, 11)
     asm.ldr(2, SP, 0)
     asm.ldr(3, SP, 8)
+    asm.mov(4, 10)  # return open in_fd in x4
     asm.add_imm(SP, SP, 160)
     asm.ldp_post(FP, LR, SP, 16)
     asm.ret()
 
 
-def emit_check_not_same_file_subroutine(asm: Arm64Asm, fn_label: str = "_check_not_same_file") -> None:
-    """Exit with code 4 if out_path equals in_path or resolves to the same (st_dev, st_ino).
+def emit_check_not_same_path_subroutine(asm: Arm64Asm, fn_label: str = "_check_not_same_path") -> None:
+    """Fast-fail exit(4) if out_path string equals in_path (before compute).
 
-    Input:  x0 = in_path, x1 = out_path, x2 = in_dev (u32 zero-ext), x3 = in_ino (u64)
-    Preserves x19-x28, FP, LR. Prevents O_TRUNC from destroying the input dataset.
+    The authoritative TOCTOU-free (st_dev, st_ino) aliasing check happens inside
+    `_write_file` on the opened output descriptor before `ftruncate(out_fd, 0)`.
+
+    Input:  x0 = in_path, x1 = out_path
+    Preserves x19-x28, FP, LR.
     """
     asm.label(fn_label)
-    asm.stp_pre(FP, LR, SP, -16)
-    asm.sub_imm(SP, SP, 160)  # [SP+0]=in_dev, [SP+8]=in_ino, [SP+16..159]=stat64 (144 B)
-    asm.str(2, SP, 0)
-    asm.str(3, SP, 8)
-
-    # 1. Exact path string check
     asm.mov(9, 0)
     asm.mov(10, 1)
     cmp_loop = f"{fn_label}_cmp_loop"
-    not_eq_str = f"{fn_label}_not_eq_str"
-    same_file = f"{fn_label}_same"
     ok_lbl = f"{fn_label}_ok"
+    same_file = f"{fn_label}_same"
 
     asm.label(cmp_loop)
     asm.ldrb(11, 9, 0)
     asm.ldrb(12, 10, 0)
     asm.cmp(11, 12)
-    asm.b_cond("ne", not_eq_str)
+    asm.b_cond("ne", ok_lbl)
     asm.cbz(11, same_file)
     asm.add_imm(9, 9, 1)
     asm.add_imm(10, 10, 1)
     asm.b(cmp_loop)
 
-    # 2. stat64(out_path, SP + 16): if destination exists and matches (st_dev, st_ino), reject
-    asm.label(not_eq_str)
-    asm.mov(0, 1)
-    asm.add_imm(1, SP, 16)
-    asm.movz(16, SYS_STAT64)
-    asm.svc(0x80)
-    asm.b_cond("cs", ok_lbl)  # ENOENT or stat error -> cannot alias existing open input
-
-    asm.ldr_w(9, SP, 16)   # out_dev
-    asm.ldr(10, SP, 24)    # out_ino
-    asm.ldr(11, SP, 0)     # in_dev
-    asm.ldr(12, SP, 8)     # in_ino
-    asm.cmp(9, 11)
-    asm.b_cond("ne", ok_lbl)
-    asm.cmp(10, 12)
-    asm.b_cond("ne", ok_lbl)
-
     asm.label(same_file)
     emit_exit(asm, 4)
 
     asm.label(ok_lbl)
-    asm.add_imm(SP, SP, 160)
-    asm.ldp_post(FP, LR, SP, 16)
     asm.ret()
 
 
 def emit_write_file_subroutine(asm: Arm64Asm, fn_label: str = "_write_file") -> None:
-    """Create/truncate file and write full buffer in a partial-write-safe loop.
+    """Open output WITHOUT O_TRUNC, verify descriptor via fstat64 against open in_fd, then ftruncate + write.
 
-    Input:  x0 = path_ptr, x1 = buf_ptr, x2 = total_len
-    Preserves x19-x28, FP, LR. Exits with code 4 on open error, 5 on write error.
+    Eliminates TOCTOU aliasing: opens O_WRONLY|O_CREAT (no O_TRUNC), calls fstat64 on the
+    opened fd (failing closed with exit 4 on any error), rejects matching (st_dev, st_ino)
+    with exit 4 before any truncation, calls ftruncate(fd, 0) for regular files (exit 5 on
+    error), writes the full buffer in a partial-write-safe loop (exit 5 on error), and checks
+    close(fd) (exit 5 on error).
+
+    Input:  x0 = path_ptr, x1 = buf_ptr, x2 = total_len, x3 = in_dev (u32), x4 = in_ino (u64)
+    Preserves x19-x28, FP, LR.
     """
     asm.label(fn_label)
     asm.stp_pre(FP, LR, SP, -16)
-    asm.mov(9, 1)  # x9 = cur_ptr
+    asm.sub_imm(SP, SP, 160)  # [SP+0]=in_dev, [SP+8]=in_ino, [SP+16..159]=struct stat64 (144 B)
+    asm.str(3, SP, 0)
+    asm.str(4, SP, 8)
+    asm.mov(9, 1)   # x9 = cur_ptr
     asm.mov(10, 2)  # x10 = rem
 
-    # fd = open(path, O_WRONLY|O_CREAT|O_TRUNC, 0o644)
-    asm.movz(1, O_WRONLY_CREAT_TRUNC)
+    # 1. fd = open(path, O_WRONLY | O_CREAT, 0o644) -- NO O_TRUNC!
+    asm.movz(1, O_WRONLY_CREAT)
     asm.movz(2, FILE_MODE_644)
     asm.movz(16, SYS_OPEN)
     asm.svc(0x80)
@@ -403,8 +393,57 @@ def emit_write_file_subroutine(asm: Arm64Asm, fn_label: str = "_write_file") -> 
     asm.b_cond("cc", ok_open)
     emit_exit(asm, 4)
     asm.label(ok_open)
-    asm.mov(11, 0)  # x11 = fd
+    asm.mov(11, 0)  # x11 = out_fd
 
+    # 2. fstat64(out_fd, SP + 16) -- fail closed on error!
+    asm.mov(0, 11)
+    asm.add_imm(1, SP, 16)
+    asm.movz(16, SYS_FSTAT64)
+    asm.svc(0x80)
+    ok_fstat = f"{fn_label}_fstat_ok"
+    asm.b_cond("cc", ok_fstat)
+    asm.mov(0, 11)
+    asm.movz(16, SYS_CLOSE)
+    asm.svc(0x80)
+    emit_exit(asm, 4)
+    asm.label(ok_fstat)
+
+    # 3. Compare (out_dev, out_ino) against open input (in_dev, in_ino) BEFORE any truncation!
+    asm.ldr_w(12, SP, 16)  # out_dev
+    asm.ldr(13, SP, 24)    # out_ino
+    asm.ldr(14, SP, 0)     # in_dev
+    asm.ldr(15, SP, 8)     # in_ino
+    not_alias = f"{fn_label}_not_alias"
+    asm.cmp(12, 14)
+    asm.b_cond("ne", not_alias)
+    asm.cmp(13, 15)
+    asm.b_cond("ne", not_alias)
+    asm.mov(0, 11)
+    asm.movz(16, SYS_CLOSE)
+    asm.svc(0x80)
+    emit_exit(asm, 4)
+    asm.label(not_alias)
+
+    # 4. If S_ISREG(st_mode), ftruncate(out_fd, 0)
+    asm.ldrh(12, SP, 20)   # st_mode at offset +4 in struct stat64 (SP+16+4)
+    asm.movz(13, S_IFMT)
+    asm.and_w(12, 12, 13)
+    asm.movz(13, S_IFREG)
+    skip_trunc = f"{fn_label}_skip_trunc"
+    asm.cmp_w(12, 13)
+    asm.b_cond("ne", skip_trunc)
+    asm.mov(0, 11)
+    asm.movz(1, 0)
+    asm.movz(16, SYS_FTRUNCATE)
+    asm.svc(0x80)
+    asm.b_cond("cc", skip_trunc)
+    asm.mov(0, 11)
+    asm.movz(16, SYS_CLOSE)
+    asm.svc(0x80)
+    emit_exit(asm, 5)
+    asm.label(skip_trunc)
+
+    # 5. Partial-write-safe write loop
     loop_lbl = f"{fn_label}_loop"
     done_lbl = f"{fn_label}_done"
     asm.label(loop_lbl)
@@ -416,18 +455,31 @@ def emit_write_file_subroutine(asm: Arm64Asm, fn_label: str = "_write_file") -> 
     asm.svc(0x80)
     ok_w = f"{fn_label}_w_ok"
     asm.b_cond("cc", ok_w)
+    asm.mov(0, 11)
+    asm.movz(16, SYS_CLOSE)
+    asm.svc(0x80)
     emit_exit(asm, 5)
     asm.label(ok_w)
     asm.cbnz(0, f"{fn_label}_w_nonzero")
+    asm.mov(0, 11)
+    asm.movz(16, SYS_CLOSE)
+    asm.svc(0x80)
     emit_exit(asm, 5)
     asm.label(f"{fn_label}_w_nonzero")
     asm.add(9, 9, 0)
     asm.sub(10, 10, 0)
     asm.b(loop_lbl)
 
+    # 6. close(out_fd) and check error
     asm.label(done_lbl)
     asm.mov(0, 11)
     asm.movz(16, SYS_CLOSE)
     asm.svc(0x80)
+    ok_close = f"{fn_label}_close_ok"
+    asm.b_cond("cc", ok_close)
+    emit_exit(asm, 5)
+    asm.label(ok_close)
+
+    asm.add_imm(SP, SP, 160)
     asm.ldp_post(FP, LR, SP, 16)
     asm.ret()

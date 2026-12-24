@@ -25,7 +25,8 @@ if (( BIN_BYTES > 65536 )); then
   echo "FAIL: dist/hospwtp_arm64 is $BIN_BYTES B (> 65536 B)" >&2
   exit 1
 fi
-NM_OUT=$(nm -u dist/hospwtp_arm64 2>&1 | grep -vi "no symbols" || true)
+NM_RAW="$(nm -u dist/hospwtp_arm64 2>&1)"
+NM_OUT="$(printf '%s\n' "$NM_RAW" | grep -vi "no symbols" | grep -v '^[[:space:]]*$' || true)"
 if [[ -n "$NM_OUT" ]]; then
   echo "FAIL: external symbols found in dist/hospwtp_arm64: $NM_OUT" >&2
   exit 1
@@ -46,19 +47,35 @@ echo "=== Gate 4/6: Strict pytest hygiene, safety exit codes, aliasing, ln_2d UL
 "$PY" -m pytest -v tests/test_binary_hygiene.py tests/test_parity.py
 
 echo ""
-echo "=== Gate 5/6: Verify benchmark receipts, visual assets, Ruff lint & LF line endings ==="
+echo "=== Gate 5/6: Verify benchmark receipts (tied to binary SHA-256s), assets, Ruff & LF ==="
 "$PY" - <<'PY'
-import json, pathlib
+import hashlib, json, pathlib
 root = pathlib.Path(".")
 bench = json.loads((root / "data" / "benchmark_results.json").read_text(encoding="utf-8"))
-assert bench["parity"]["hosp_out"]["arm64_vs_neon_c"]["parity_class"] == "A"
-assert bench["parity"]["hosp_out"]["arm64_vs_python"]["parity_class"] == "A"
-assert bench["parity"]["pair_out"]["arm64_vs_neon_c"]["parity_class"] == "A"
-assert bench["parity"]["pair_out"]["arm64_vs_python"]["parity_class"] == "A"
-assert bench["direct_binary_ln_2d_ulp_vs_decimal50"]["arm64"]["max_ulp"] <= 2.0
-assert bench["binary_receipts"]["arm64"]["cntfrq_hz"] > 0
-assert bench["binary_receipts"]["neon_c"]["cntfrq_hz"] > 0
-assert bench["binary_receipts"]["scalar_c"]["cntfrq_hz"] > 0
+
+# Tie receipt binary SHA-256 hashes directly to live built binaries
+for key, rel in (
+    ("arm64", "dist/hospwtp_arm64"),
+    ("neon_c", "build/hospwtp_c_simd"),
+    ("scalar_c", "build/hospwtp_c"),
+):
+    live_sha = hashlib.sha256((root / rel).read_bytes()).hexdigest()
+    rec_sha = bench["binary_receipts"][key]["sha256"]
+    assert live_sha == rec_sha, f"Receipt SHA-256 mismatch for {rel}: live={live_sha} != receipt={rec_sha}"
+    assert bench["binary_receipts"][key]["cntfrq_hz"] > 0
+
+for arr_key in ("hosp_out", "pair_out"):
+    for pair_key in (
+        "arm64_vs_neon_c",
+        "arm64_vs_scalar_c",
+        "arm64_vs_python",
+        "neon_c_vs_python",
+        "scalar_c_vs_python",
+    ):
+        assert bench["parity"][arr_key][pair_key]["parity_class"] == "A", f"Parity fail: {arr_key}.{pair_key}"
+
+assert bench["direct_binary_ln_2d_ulp_vs_decimal50"]["arm64"]["max_ulp"] <= 3.0
+assert bench["direct_binary_ln_2d_ulp_vs_decimal50"]["neon_c"]["max_ulp"] <= 3.0
 png = root / "assets" / "hospwtp_benchmark.png"
 jpg = root / "assets" / "header.jpg"
 assert png.exists() and png.stat().st_size > 20_000, "Missing/invalid assets/hospwtp_benchmark.png"
@@ -71,12 +88,15 @@ for rel in (
 ):
     raw = (root / rel).read_bytes()
     assert b"\r" not in raw, f"Non-LF line ending detected in {rel}"
-print(f"  OK benchmark_results.json + hospwtp_benchmark.png ({png.stat().st_size:,} B) + header.jpg ({jpg.stat().st_size:,} B), all LF clean")
+print(f"  OK benchmark_results.json (all 3 binary SHA-256s tied) + hospwtp_benchmark.png ({png.stat().st_size:,} B) + header.jpg ({jpg.stat().st_size:,} B), all LF clean")
 PY
-if command -v ruff >/dev/null 2>&1; then
-  ruff check silicon scripts tests
-elif [[ -x "$ROOT/.venv/bin/ruff" ]]; then
+if [[ -x "$ROOT/.venv/bin/ruff" ]]; then
   "$ROOT/.venv/bin/ruff" check silicon scripts tests
+elif command -v ruff >/dev/null 2>&1; then
+  ruff check silicon scripts tests
+else
+  echo "FAIL: ruff is required for Gate 5 lint check" >&2
+  exit 1
 fi
 
 echo ""

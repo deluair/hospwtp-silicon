@@ -3,11 +3,13 @@
 
 Emits `dist/hospwtp_arm64` directly from 32-bit AArch64 machine-code words:
   - ZERO C compiler, ZERO assembler, ZERO linker, ZERO external libc/libm symbols (`nm -u` empty)
-  - Direct XNU syscalls (`svc #0x80`): open, fstat64, stat64, lseek, mmap, write, close, exit
+  - Direct XNU syscalls (`svc #0x80`): open, fstat64, lseek, ftruncate, mmap, write, close, exit
   - Inline SHA-256 `LC_CODE_SIGNATURE` ad-hoc signature (`codesign -vvv` valid)
-  - Zero-load hoisted 128-bit NEON `.2d` branch-free `ln_2d` (14 constants resident in `v16..v29`)
+  - Zero-load hoisted 128-bit NEON `.2d` branch-free `ln_2d` (15 constants resident in `v16..v30`,
+    including branchless `2^54` subnormal normalization down to `2^-1074`)
+  - Inlined open-addressing Fibonacci hash probe with zero inner-loop stack spills
   - Mode 0: Capps-Dranove-Satterthwaite Hospital Merger WTP, Patient Diversion Ratios,
-            Patient-Weighted HHI/ΔHHI, Monopoly Share-Cap Sensitivity Sweep & FTC/DOJ 2023 Screen
+            Patient-Weighted HHI/ΔHHI, Monopoly Share-Cap Sensitivity Sweep & Guidelines Screen
   - Mode 1: Direct binary `ln_2d` ULP diagnostic probe across arbitrary FP64 vectors
 """
 
@@ -29,7 +31,8 @@ from silicon.math_neon import (  # noqa: E402
     emit_ln_2d_preload_regs,
 )
 from silicon.runtime_helpers import (  # noqa: E402
-    emit_check_not_same_file_subroutine,
+    SYS_CLOSE,
+    emit_check_not_same_path_subroutine,
     emit_exit,
     emit_mmap_anon,
     emit_open_lseek_mmap_ro_subroutine,
@@ -91,6 +94,8 @@ F_DHHI_THRESH = 288
 F_PCAP = 296
 F_IN_DEV = 304
 F_IN_INO = 312
+F_IN_FD = 320
+F_Z_CUR = 328
 FRAME_SIZE = 352
 
 
@@ -99,6 +104,24 @@ def _emit_check_finite_x(asm: Arm64Asm, x_bits: int, tmp: int, fail_lbl: str) ->
     asm.ubfx(tmp, x_bits, 52, 11)
     asm.cmp_imm(tmp, 0x7FF)
     asm.b_cond("eq", fail_lbl)
+
+
+def _emit_check_all_finite_subroutine(asm: Arm64Asm, fn_label: str = "_check_all_finite") -> None:
+    """Verify x1 IEEE-754 FP64 values starting at x0 are all finite; exit(7) on any Inf/NaN.
+
+    Input: x0 = double* ptr, x1 = count. Clobbers x0-x3.
+    """
+    asm.label(fn_label)
+    loop = f"{fn_label}_loop"
+    done = f"{fn_label}_done"
+    asm.cbz(1, done)
+    asm.label(loop)
+    asm.ldr_post(2, 0, 8)
+    _emit_check_finite_x(asm, 2, 3, "_fail_dom_7")
+    asm.subs_imm(1, 1, 1)
+    asm.b_cond("ne", loop)
+    asm.label(done)
+    asm.ret()
 
 
 def _emit_copy_qwords_subroutine(asm: Arm64Asm, fn_label: str = "_copy_qwords") -> None:
@@ -116,59 +139,62 @@ def _emit_copy_qwords_subroutine(asm: Arm64Asm, fn_label: str = "_copy_qwords") 
     asm.ret()
 
 
-def _emit_ht_find_or_insert_subroutine(asm: Arm64Asm, fn_label: str = "_ht_find_or_insert") -> None:
-    """Open-addressing 16B-slot hash table lookup/insert for pair key = (a << 32) | b.
+def _emit_ht_find_or_insert_inline(asm: Arm64Asm, key_reg: int, dst_po_reg: int, tag: str) -> None:
+    """Inlined open-addressing 16B-slot Fibonacci hash probe returning `&pair_out[pid]`.
 
-    Input:
-      x0  = key (guaranteed non-zero since b >= 1)
-      x19 = ht_ptr ({uint64 key; uint32 idx; uint32 pad})
-      x20 = ht_mask (T - 1)
-      x21 = ht_shift (64 - log2(T))
-      x22 = pair_ids_ptr (uint32[P, 2])
-      x23 = P (current unique pair count; incremented in place on insert)
-      x27 = FIB_HASH_MUL (0x9E3779B97F4A7C15)
+    Inputs:
+      key_reg = key = (a << 32) | b (non-zero since b >= 1)
+      x12     = pair_stride_bytes
+      x16     = pair_out_ptr
+      x19     = ht_ptr ({uint64 key; uint32 idx; uint32 pad})
+      x20     = ht_mask (T - 1)
+      x21     = ht_shift (64 - log2(T))
+      x22     = pair_ids_ptr (uint32[P, 2])
+      x23     = P (incremented in place on insert)
+      x27     = FIB_HASH_MUL (0x9E3779B97F4A7C15)
     Output:
-      x0  = pid (uint32 zero-extended)
-      x23 = updated P
-    Clobbers ONLY x0..x5; preserves ALL other GP registers and ALL NEON v0..v31.
+      dst_po_reg = &pair_out[pid, 0]
+      x23        = updated P
+    Clobbers ONLY x1..x5 and dst_po_reg; preserves x8..x12, x15..x28 and ALL NEON v0..v31.
     """
-    asm.label(fn_label)
-    asm.eor_reg_lsr(1, 0, 0, 32)   # x1 = key ^ (key >> 32)
-    asm.mul(1, 1, 27)              # x1 *= FIB_HASH_MUL
-    asm.lsrv(1, 1, 21)             # x1 >>= ht_shift
-    asm.and_reg(1, 1, 20)          # slot = x1 & ht_mask
+    loop = f"_ht_{tag}_loop"
+    found = f"_ht_{tag}_found"
+    insert = f"_ht_{tag}_insert"
+    done = f"_ht_{tag}_done"
 
-    loop = f"{fn_label}_loop"
-    found = f"{fn_label}_found"
-    insert = f"{fn_label}_insert"
+    # 3-instruction Fibonacci hash: slot = ((key ^ (key >> 32)) * FIB_HASH_MUL) >> ht_shift
+    # Since ht_shift = 64 - log2(T), initial slot is already in [0, T - 1] with no mask needed.
+    asm.eor_reg_lsr(1, key_reg, key_reg, 32)
+    asm.mul(1, 1, 27)
+    asm.lsrv(1, 1, 21)
 
     asm.label(loop)
-    asm.lsl_imm(2, 1, 4)           # slot * 16
-    asm.add(2, 19, 2)              # &ht[slot]
-    asm.ldr(3, 2, 0)               # k = ht[slot].key
-    asm.cmp(3, 0)
+    asm.add(2, 19, 1, shift_lsl=4)  # &ht[slot]
+    asm.ldr(3, 2, 0)                # k = ht[slot].key
+    asm.cmp(3, key_reg)
     asm.b_cond("eq", found)
     asm.cbz(3, insert)
     asm.add_imm(1, 1, 1)
     asm.and_reg(1, 1, 20)
     asm.b(loop)
 
-    asm.label(found)
-    asm.ldr_w(0, 2, 8)             # return ht[slot].idx
-    asm.ret()
-
     asm.label(insert)
-    asm.mov(4, 23)                 # pid = P
-    asm.add_imm(23, 23, 1)         # P++
-    asm.str(0, 2, 0)               # ht[slot].key = key
-    asm.str_w(4, 2, 8)             # ht[slot].idx = pid
-    asm.lsr_imm(5, 0, 32)          # a = key >> 32
-    asm.lsl_imm(3, 4, 3)           # pid * 8
-    asm.add(3, 22, 3)              # &pair_ids[2*pid]
-    asm.str_w(5, 3, 0)             # pair_ids[2*pid] = a
-    asm.str_w(0, 3, 4)             # pair_ids[2*pid+1] = b (low 32 bits of key)
-    asm.mov(0, 4)                  # return pid
-    asm.ret()
+    asm.mov(4, 23)                  # pid = P
+    asm.add_imm(23, 23, 1)          # P++
+    asm.str(key_reg, 2, 0)          # ht[slot].key = key
+    asm.str_w(4, 2, 8)              # ht[slot].idx = pid
+    asm.lsr_imm(5, key_reg, 32)     # a = key >> 32
+    asm.add(3, 22, 4, shift_lsl=3)  # &pair_ids[2*pid]
+    asm.str_w(5, 3, 0)              # pair_ids[2*pid] = a
+    asm.str_w(key_reg, 3, 4)        # pair_ids[2*pid+1] = b
+    asm.madd(dst_po_reg, 4, 12, 16) # dst_po = pair_out + pid * pair_stride_bytes
+    asm.b(done)
+
+    asm.label(found)
+    asm.ldr_w(4, 2, 8)              # pid = ht[slot].idx
+    asm.madd(dst_po_reg, 4, 12, 16) # dst_po = pair_out + pid * pair_stride_bytes
+
+    asm.label(done)
 
 
 def build_hospwtp_binary(out_path: pathlib.Path | None = None) -> dict:
@@ -204,21 +230,20 @@ def build_hospwtp_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.str(9, FP, F_IN_PATH)
     asm.str(10, FP, F_OUT_PATH)
 
-    # Open, fstat64, lseek, mmap RO input file (min 64 B header)
+    # Open, fstat64, lseek, mmap RO input file (min 64 B header); keeps in_fd open!
     asm.mov(0, 9)
     asm.movz(1, 64)
-    asm.bl("_open_mmap_ro")        # returns x0=in_ptr, x1=in_size, x2=in_dev, x3=in_ino
+    asm.bl("_open_mmap_ro")        # returns x0=in_ptr, x1=in_size, x2=in_dev, x3=in_ino, x4=in_fd
     asm.str(0, FP, F_IN_PTR)
     asm.str(1, FP, F_IN_SIZE)
     asm.str(2, FP, F_IN_DEV)
     asm.str(3, FP, F_IN_INO)
+    asm.str(4, FP, F_IN_FD)
 
-    # Input == output aliasing check (exact path OR (st_dev, st_ino)) BEFORE any O_TRUNC!
+    # Fast-fail exact path aliasing check; authoritative TOCTOU-free fstat64(out_fd) runs in _write_file
     asm.ldr(0, FP, F_IN_PATH)
     asm.ldr(1, FP, F_OUT_PATH)
-    asm.ldr(2, FP, F_IN_DEV)
-    asm.ldr(3, FP, F_IN_INO)
-    asm.bl("_check_not_same_file")
+    asm.bl("_check_not_same_path")
 
     # Read CNTFRQ_EL0 live
     asm.mrs_cntfrq(9)
@@ -656,7 +681,7 @@ def build_hospwtp_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.label("_p1a_hhi_done")
 
     # -------------------------------------------------------------------------
-    # PRELOAD ALL 14 `_ln_2d_hoisted` CONSTANTS INTO v16..v29 ONCE FOR PASS 1B & 2A!
+    # PRELOAD ALL 15 `_ln_2d_hoisted` CONSTANTS INTO v16..v30 ONCE FOR PASS 1B & 2A!
     # -------------------------------------------------------------------------
     emit_ln_2d_preload_regs(asm, ln_consts)
 
@@ -681,7 +706,7 @@ def build_hospwtp_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.ldr_d_reg_lsl3(5, 19, 9)   # d5 = s_cap[c]
     asm.dup_2d_elem0(5, 5)         # v5 = [sc, sc]
     asm.add_imm(27, 9, 2)
-    asm.lsl_imm(27, 27, 3)         # x27 = col byte offset = (2 + c) * 8
+    asm.add(27, 25, 27, shift_lsl=3) # x27 = &hosp_out[0, 2 + c] (pre-offset base!)
 
     asm.movz(10, 0)                # x10 = m
     asm.sub_imm(11, 21, 1)         # M - 1
@@ -689,10 +714,9 @@ def build_hospwtp_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.cmp(10, 11)
     asm.b_cond("hs", "_p1b_m_tail")
 
-    asm.lsl_imm(12, 10, 3)         # m * 8
-    asm.add(13, 22, 12)            # &row_s[m]
+    asm.add(13, 22, 10, shift_lsl=3) # &row_s[m]
     asm.ldur_q(6, 13, 0)           # v6 = [s[m], s[m+1]]
-    asm.add(13, 23, 12)            # &row_N[m]
+    asm.add(13, 23, 10, shift_lsl=3) # &row_N[m]
     asm.ldur_q(7, 13, 0)           # v7 = [N[m], N[m+1]]
 
     asm.fmin_2d(6, 6, 5)           # seff = min(s, sc) (IEEE-754 NaN-propagating)
@@ -705,18 +729,14 @@ def build_hospwtp_binary(out_path: pathlib.Path | None = None) -> dict:
 
     # Scatter-add lane 0 -> row_hosp[m], lane 1 -> row_hosp[m+1]
     asm.ldr_w_reg_lsl2(13, 24, 10)
-    asm.mul(13, 13, 26)
-    asm.add(13, 25, 13)
-    asm.add(13, 13, 27)
+    asm.madd(13, 13, 26, 27)
     asm.ldr_d(7, 13, 0)
     asm.fadd_d(7, 7, 0)
     asm.str_d(7, 13, 0)
 
     asm.add_imm(14, 10, 1)
     asm.ldr_w_reg_lsl2(13, 24, 14)
-    asm.mul(13, 13, 26)
-    asm.add(13, 25, 13)
-    asm.add(13, 13, 27)
+    asm.madd(13, 13, 26, 27)
     asm.ldr_d(7, 13, 0)
     asm.fadd_d(7, 7, 6)
     asm.str_d(7, 13, 0)
@@ -736,9 +756,7 @@ def build_hospwtp_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.fmul_d(0, 0, 7)
     asm.fneg_d(0, 0)
     asm.ldr_w_reg_lsl2(13, 24, 10)
-    asm.mul(13, 13, 26)
-    asm.add(13, 25, 13)
-    asm.add(13, 13, 27)
+    asm.madd(13, 13, 26, 27)
     asm.ldr_d(7, 13, 0)
     asm.fadd_d(7, 7, 0)
     asm.str_d(7, 13, 0)
@@ -751,30 +769,39 @@ def build_hospwtp_binary(out_path: pathlib.Path | None = None) -> dict:
     # -------------------------------------------------------------------------
     # PASS 2A: All-Overlapping-Pairs ZIP-by-ZIP Co-Occurrence 2-Wide NEON Sweep
     # -------------------------------------------------------------------------
-    # Persistent registers across Pass 2A:
-    #   v16..v29 = 14 hoisted ln_2d constants (v18 == 1.0)
-    #   v30 = [20000.0, 20000.0]
+    # Persistent registers across Pass 2A (ZERO inner-loop stack spills!):
+    #   v16..v30 = 15 hoisted ln_2d constants (v18 == 1.0, v30 == 2^54)
+    #   v31 = [N_z, N_z], v15 = [-N_z, -N_z]
+    #   x8  = s_cap_ptr, x9 = C, x11 = row_cases_ptr, x12 = pair_stride_bytes
+    #   x16 = pair_out_ptr, x17 = row_s_ptr
     #   x19 = ht_ptr, x20 = ht_mask, x21 = ht_shift, x22 = pair_ids_ptr, x23 = P (0)
-    #   x24 = z, x25 = i, x26 = j, x27 = FIB_HASH_MUL, x28 = s1
-    asm.ldr_q_lit(30, c_20k_2d)
+    #   x24 = row_hosp_ptr, x25 = i, x26 = j, x27 = FIB_HASH_MUL, x28 = s1
+    asm.ldr(8, FP, F_SCAP_PTR)
+    asm.ldr(9, FP, F_C)
+    asm.ldr(11, FP, F_RCASES_PTR)
+    asm.ldr(12, FP, F_PAIR_STRIDE)
+    asm.lsl_imm(12, 12, 3)         # x12 = pair_stride_bytes
+    asm.ldr(16, FP, F_POUT_PTR)
+    asm.ldr(17, FP, F_ROWS_PTR)
     asm.ldr(19, FP, F_HT_PTR)
     asm.ldr(20, FP, F_HT_MASK)
     asm.ldr(21, FP, F_HT_SHIFT)
     asm.ldr(22, FP, F_PIDS_PTR)
     asm.movz(23, 0)                # P = 0
+    asm.ldr(24, FP, F_RHOSP_PTR)
     asm.mov_imm64(27, FIB_HASH_MUL)
-    asm.ldr(12, FP, F_PAIR_STRIDE)
-    asm.lsl_imm(12, 12, 3)         # x12 = pair_stride_bytes (preserved across _ht & _ln!)
 
-    asm.movz(24, 0)                # z = 0
+    asm.movz(6, 0)
+    asm.str(6, FP, F_Z_CUR)        # z = 0
     asm.label("_p2a_zip_loop")
+    asm.ldr(5, FP, F_Z_CUR)
     asm.ldr(6, FP, F_Z)
-    asm.cmp(24, 6)
+    asm.cmp(5, 6)
     asm.b_cond("hs", "_p2a_done")
 
     asm.ldr(6, FP, F_ZOFF_PTR)
-    asm.ldr_w_reg_lsl2(25, 6, 24)  # s0 = zip_off[z] -> i starts at s0
-    asm.add_imm(7, 24, 1)
+    asm.ldr_w_reg_lsl2(25, 6, 5)   # s0 = zip_off[z] -> i starts at s0
+    asm.add_imm(7, 5, 1)
     asm.ldr_w_reg_lsl2(28, 6, 7)   # s1 = zip_off[z+1]
     asm.sub(6, 28, 25)             # k = s1 - s0
     asm.cmp_imm(6, 2)
@@ -793,53 +820,40 @@ def build_hospwtp_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.cmp(6, 28)
     asm.b_cond("hs", "_p2a_zip_next")
 
-    asm.ldr(11, FP, F_RHOSP_PTR)   # x11 = row_hosp
-    asm.ldr_w_reg_lsl2(15, 11, 25) # a = row_hosp[i]
+    asm.ldr_w_reg_lsl2(15, 24, 25) # a = row_hosp[i]
     asm.lsl_imm(15, 15, 32)        # x15 = key_hi = a << 32
 
-    asm.ldr(6, FP, F_RCASES_PTR)
-    asm.ldr_d_reg_lsl3(13, 6, 25)  # qa
+    asm.ldr_d_reg_lsl3(13, 11, 25) # qa = row_cases[i]
     asm.dup_2d_elem0(13, 13)       # v13 = [qa, qa]
 
-    asm.ldr(6, FP, F_ROWS_PTR)
-    asm.ldr_d_reg_lsl3(14, 6, 25)  # sa
-    asm.fsub_d(12, 18, 14)         # 1.0 - sa (strictly > 0 because k >= 2)
+    asm.ldr_d_reg_lsl3(14, 17, 25) # sa = row_s[i]
+    asm.fsub_d(12, 18, 14)         # 1.0 - sa (if rounding produces 0.0, post-compute finiteness check exits 7)
     asm.fdiv_d(12, 18, 12)         # inv_1msa = 1.0 / (1.0 - sa)
     asm.dup_2d_elem0(14, 14)       # v14 = [sa, sa]
     asm.dup_2d_elem0(12, 12)       # v12 = [inv_1msa, inv_1msa]
 
     asm.add_imm(26, 25, 1)         # j = i + 1
 
-    # Inner 2-wide NEON .2d loop: while (j + 1 < s1)
+    # Inner 2-wide NEON .2d loop: while (j + 1 < s1) -- ZERO stack loads, INLINED hash probe!
     asm.label("_p2a_j_vec")
     asm.add_imm(6, 26, 1)
     asm.cmp(6, 28)
     asm.b_cond("hs", "_p2a_j_tail")
 
-    # Lookup/insert (a, b0) -> po0 (x14) and (a, b1) -> po1 (x13)
-    asm.ldr(11, FP, F_RHOSP_PTR)
-    asm.ldr_w_reg_lsl2(0, 11, 26)  # b0
+    # Inline lookup/insert (a, b0) -> po0 (x14) and (a, b1) -> po1 (x13)
+    asm.ldr_w_reg_lsl2(0, 24, 26)  # b0 = row_hosp[j]
     asm.orr_reg(0, 15, 0)          # key0 = (a << 32) | b0
-    asm.bl("_ht_find_or_insert")   # x0 = pid0
-    asm.ldr(6, FP, F_POUT_PTR)
-    asm.mul(14, 0, 12)
-    asm.add(14, 6, 14)             # x14 = po0
+    _emit_ht_find_or_insert_inline(asm, 0, 14, tag="jvec0")
 
     asm.add_imm(7, 26, 1)
-    asm.ldr_w_reg_lsl2(0, 11, 7)   # b1
+    asm.ldr_w_reg_lsl2(0, 24, 7)   # b1 = row_hosp[j+1]
     asm.orr_reg(0, 15, 0)          # key1 = (a << 32) | b1
-    asm.bl("_ht_find_or_insert")   # x0 = pid1
-    asm.ldr(6, FP, F_POUT_PTR)
-    asm.mul(13, 0, 12)
-    asm.add(13, 6, 13)             # x13 = po1
+    _emit_ht_find_or_insert_inline(asm, 0, 13, tag="jvec1")
 
     # Load v_qb = [qb0, qb1] (v5), v_sb = [sb0, sb1] (v11)
-    asm.lsl_imm(6, 26, 3)          # j * 8
-    asm.ldr(7, FP, F_RCASES_PTR)
-    asm.add(7, 7, 6)
+    asm.add(7, 11, 26, shift_lsl=3) # &row_cases[j]
     asm.ldur_q(5, 7, 0)            # v5 = v_qb
-    asm.ldr(7, FP, F_ROWS_PTR)
-    asm.add(7, 7, 6)
+    asm.add(7, 17, 26, shift_lsl=3) # &row_s[j]
     asm.ldur_q(11, 7, 0)           # v11 = v_sb
 
     # Compute 2-wide diversion numerators & ΔHHI numerator
@@ -848,8 +862,9 @@ def build_hospwtp_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.fmul_2d(8, 7, 12)          # v8 = v_dab = N_prod * inv_1msa
     asm.fsub_2d(9, 18, 11)         # v9 = 1.0 - sb
     asm.fdiv_2d(9, 7, 9)           # v9 = v_dba = N_prod / (1.0 - sb)
+    asm.ldr_q_lit(7, c_20k_2d)     # v7 = [20000.0, 20000.0]
     asm.fadd_2d(5, 13, 5)          # v5 = qa + qb
-    asm.fmul_2d(6, 30, 6)          # v6 = 20000.0 * prod
+    asm.fmul_2d(6, 7, 6)           # v6 = 20000.0 * prod
     asm.fmul_2d(5, 5, 6)           # v5 = v_dhhi = (qa + qb) * 20000 * prod
 
     # Scatter-add po0[0..1] and po1[0..1] via 128-bit NEON zip1/zip2 + fadd.2d!
@@ -880,9 +895,7 @@ def build_hospwtp_binary(out_path: pathlib.Path | None = None) -> dict:
 
     # Capps-Dranove-Satterthwaite ΔWTP across all C caps (2 pairs simultaneously in NEON .2d!)
     asm.fadd_2d(10, 14, 11)        # v10 = v_sum = sa + sb
-    asm.ldr(8, FP, F_SCAP_PTR)     # x8 = s_cap
-    asm.ldr(9, FP, F_C)            # x9 = C
-    asm.movz(10, 0)                # x10 = c
+    asm.movz(10, 0)                # x10 = c (x8 = s_cap_ptr, x9 = C already in registers!)
     asm.label("_p2a_jvec_c")
     asm.cmp(10, 9)
     asm.b_cond("hs", "_p2a_jvec_c_done")
@@ -921,26 +934,21 @@ def build_hospwtp_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.cmp(26, 28)
     asm.b_cond("hs", "_p2a_i_next")
 
-    asm.ldr(11, FP, F_RHOSP_PTR)
-    asm.ldr_w_reg_lsl2(0, 11, 26)  # b
+    asm.ldr_w_reg_lsl2(0, 24, 26)  # b = row_hosp[j]
     asm.orr_reg(0, 15, 0)          # key = (a << 32) | b
-    asm.bl("_ht_find_or_insert")   # x0 = pid
-    asm.ldr(6, FP, F_POUT_PTR)
-    asm.mul(14, 0, 12)
-    asm.add(14, 6, 14)             # x14 = po
+    _emit_ht_find_or_insert_inline(asm, 0, 14, tag="jtail")
 
-    asm.ldr(6, FP, F_RCASES_PTR)
-    asm.ldr_d_reg_lsl3(5, 6, 26)   # d5 = qb
-    asm.ldr(6, FP, F_ROWS_PTR)
-    asm.ldr_d_reg_lsl3(11, 6, 26)  # d11 = sb
+    asm.ldr_d_reg_lsl3(5, 11, 26)  # d5 = qb = row_cases[j]
+    asm.ldr_d_reg_lsl3(11, 17, 26) # d11 = sb = row_s[j]
 
     asm.fmul_d(6, 14, 11)          # prod = sa * sb
     asm.fmul_d(7, 31, 6)           # N_prod = N_z * prod
     asm.fmul_d(8, 7, 12)           # dab = N_prod * inv_1msa
     asm.fsub_d(9, 18, 11)          # 1 - sb
     asm.fdiv_d(9, 7, 9)            # dba = N_prod / (1 - sb)
+    asm.ldr_d_lit(7, c_20k_2d)     # d7 = 20000.0
     asm.fadd_d(5, 13, 5)           # qa + qb
-    asm.fmul_d(6, 30, 6)           # 20000 * prod
+    asm.fmul_d(6, 7, 6)            # 20000 * prod
     asm.fmul_d(5, 5, 6)            # dhhi
 
     asm.ldr_d(0, 14, 0)
@@ -957,9 +965,7 @@ def build_hospwtp_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.str_d(0, 14, 40)
 
     asm.fadd_d(10, 14, 11)         # d10 = sum_s = sa + sb
-    asm.ldr(8, FP, F_SCAP_PTR)
-    asm.ldr(9, FP, F_C)
-    asm.movz(10, 0)
+    asm.movz(10, 0)                # c = 0 (x8 = s_cap_ptr, x9 = C already in registers!)
     asm.label("_p2a_jtail_c")
     asm.cmp(10, 9)
     asm.b_cond("hs", "_p2a_i_next")
@@ -989,7 +995,9 @@ def build_hospwtp_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.b("_p2a_i_loop")
 
     asm.label("_p2a_zip_next")
-    asm.add_imm(24, 24, 1)
+    asm.ldr(5, FP, F_Z_CUR)
+    asm.add_imm(5, 5, 1)
+    asm.str(5, FP, F_Z_CUR)
     asm.b("_p2a_zip_loop")
 
     asm.label("_p2a_done")
@@ -1145,6 +1153,24 @@ def build_hospwtp_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.str(9, FP, F_TICKS)
 
     # =========================================================================
+    # POST-COMPUTE IEEE-754 FINITENESS AUDIT (exit 7 on any Inf/NaN output!)
+    # =========================================================================
+    asm.ldr(9, FP, F_TOTDIS)
+    _emit_check_finite_x(asm, 9, 10, "_fail_dom_7")
+
+    asm.ldr(0, FP, F_HOUT_PTR)
+    asm.ldr(1, FP, F_H)
+    asm.ldr(9, FP, F_HOSP_STRIDE)
+    asm.mul(1, 1, 9)
+    asm.bl("_check_all_finite")
+
+    asm.ldr(0, FP, F_POUT_PTR)
+    asm.ldr(1, FP, F_P)
+    asm.ldr(9, FP, F_PAIR_STRIDE)
+    asm.mul(1, 1, 9)
+    asm.bl("_check_all_finite")
+
+    # =========================================================================
     # PACK & WRITE 128-BYTE HEADER + PAYLOAD TO OUTPUT FILE
     # =========================================================================
     asm.ldr(19, FP, F_H)
@@ -1230,11 +1256,18 @@ def build_hospwtp_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.mov(2, 25)
     asm.bl("_copy_qwords")
 
-    # Write output file
+    # Write output file (TOCTOU-free open without O_TRUNC -> fstat64 -> ftruncate -> write)
     asm.ldr(0, FP, F_OUT_PATH)
     asm.mov(1, 27)
     asm.mov(2, 26)
+    asm.ldr(3, FP, F_IN_DEV)
+    asm.ldr(4, FP, F_IN_INO)
     asm.bl("_write_file")
+
+    # Close pinned input fd
+    asm.ldr(0, FP, F_IN_FD)
+    asm.movz(16, SYS_CLOSE)
+    asm.svc(0x80)
 
     # Print summary line to stdout (zero libc!)
     emit_write_literal(asm, "_msg_ok", b"hospwtp_ok H=")
@@ -1341,6 +1374,11 @@ def build_hospwtp_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.sub(9, 9, 10)
     asm.str(9, FP, F_TICKS)
 
+    # Post-compute finiteness audit on mode=1 outputs (exit 7 on any Inf/NaN)
+    asm.mov(0, 26)
+    asm.mov(1, 22)
+    asm.bl("_check_all_finite")
+
     # Header for mode=1
     asm.mov_imm64(9, OUT_MAGIC_U64)
     asm.str(9, 25, 0)
@@ -1356,7 +1394,13 @@ def build_hospwtp_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.ldr(0, FP, F_OUT_PATH)
     asm.mov(1, 25)
     asm.mov(2, 24)
+    asm.ldr(3, FP, F_IN_DEV)
+    asm.ldr(4, FP, F_IN_INO)
     asm.bl("_write_file")
+
+    asm.ldr(0, FP, F_IN_FD)
+    asm.movz(16, SYS_CLOSE)
+    asm.svc(0x80)
 
     emit_write_literal(asm, "_msg_ln_ok", b"hospwtp_ln_ok M=")
     asm.mov(0, 22)
@@ -1383,11 +1427,11 @@ def build_hospwtp_binary(out_path: pathlib.Path | None = None) -> dict:
     # SUBROUTINES
     # =========================================================================
     emit_open_lseek_mmap_ro_subroutine(asm, "_open_mmap_ro")
-    emit_check_not_same_file_subroutine(asm, "_check_not_same_file")
+    emit_check_not_same_path_subroutine(asm, "_check_not_same_path")
     emit_write_file_subroutine(asm, "_write_file")
     emit_print_u64_subroutine(asm, "_print_u64")
     emit_ln_2d_hoisted_subroutine(asm, "_ln_2d_hoisted")
-    _emit_ht_find_or_insert_subroutine(asm, "_ht_find_or_insert")
+    _emit_check_all_finite_subroutine(asm, "_check_all_finite")
     _emit_copy_qwords_subroutine(asm, "_copy_qwords")
 
     machine_bytes, code_len = asm.assemble()

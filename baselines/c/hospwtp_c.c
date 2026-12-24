@@ -76,6 +76,12 @@ static inline int is_finite_f64(double x) {
     return ((bits >> 52) & 0x7FFULL) != 0x7FFULL;
 }
 
+static void check_all_finite_or_exit(const double *arr, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (!is_finite_f64(arr[i])) exit(7);
+    }
+}
+
 static inline uint64_t read_ticks(void) {
 #if defined(__aarch64__)
     uint64_t val = 0;
@@ -114,9 +120,30 @@ static void *alloc_anon(size_t bytes) {
     return p;
 }
 
-static void write_all_or_exit(const char *path, const void *buf, size_t len) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+static void write_all_checked_or_exit(
+    const char *path,
+    const void *buf,
+    size_t len,
+    dev_t in_dev,
+    ino_t in_ino
+) {
+    int fd = open(path, O_WRONLY | O_CREAT, 0644);
     if (fd < 0) exit(4);
+    struct stat st_out;
+    if (fstat(fd, &st_out) != 0) {
+        close(fd);
+        exit(4);
+    }
+    if (st_out.st_dev == in_dev && st_out.st_ino == in_ino) {
+        close(fd);
+        exit(4);
+    }
+    if (S_ISREG(st_out.st_mode)) {
+        if (ftruncate(fd, 0) != 0) {
+            close(fd);
+            exit(5);
+        }
+    }
     const uint8_t *ptr = (const uint8_t *)buf;
     size_t rem = len;
     while (rem > 0) {
@@ -128,7 +155,7 @@ static void write_all_or_exit(const char *path, const void *buf, size_t len) {
         ptr += (size_t)n;
         rem -= (size_t)n;
     }
-    close(fd);
+    if (close(fd) != 0) exit(5);
 }
 
 static inline uint32_t ht_find_or_insert(
@@ -178,22 +205,17 @@ int main(int argc, char **argv) {
     }
     size_t fsize = (size_t)fsize_off;
 
-    /* Input == output aliasing guard before any O_TRUNC */
+    /* Fast-fail exact path check; authoritative TOCTOU-free fstat(out_fd) happens before ftruncate */
     if (strcmp(in_path, out_path) == 0) {
         close(fd);
         return 4;
     }
-    struct stat st_out;
-    if (stat(out_path, &st_out) == 0) {
-        if (st_out.st_dev == st_in.st_dev && st_out.st_ino == st_in.st_ino) {
-            close(fd);
-            return 4;
-        }
-    }
 
     const uint8_t *in_buf = (const uint8_t *)mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (in_buf == MAP_FAILED) return 2;
+    if (in_buf == MAP_FAILED) {
+        close(fd);
+        return 2;
+    }
 
     InHeader hdr;
     memcpy(&hdr, in_buf, sizeof(InHeader));
@@ -220,6 +242,8 @@ int main(int argc, char **argv) {
         uint64_t t1 = read_ticks();
         uint64_t ticks = t1 - t0;
 
+        check_all_finite_or_exit(y, hdr.M);
+
         OutHeader oh;
         memset(&oh, 0, sizeof(oh));
         oh.magic = OUT_MAGIC_U64;
@@ -229,7 +253,8 @@ int main(int argc, char **argv) {
         oh.ticks = ticks;
         oh.cntfrq_hz = freq;
         memcpy(out_buf, &oh, sizeof(oh));
-        write_all_or_exit(out_path, out_buf, out_bytes);
+        write_all_checked_or_exit(out_path, out_buf, out_bytes, st_in.st_dev, st_in.st_ino);
+        close(fd);
         printf("hospwtp_ln_ok M=%u ticks=%llu cntfrq=%llu ns=%llu\n",
                hdr.M, (unsigned long long)ticks, (unsigned long long)freq,
                (unsigned long long)ticks_to_ns(ticks, freq));
@@ -449,6 +474,11 @@ int main(int argc, char **argv) {
     uint64_t ticks = t1 - t0;
     /* ================= END TIMED COMPUTE REGION ================= */
 
+    /* Post-compute IEEE-754 finiteness audit before serialization (exit 7 on any Inf/NaN) */
+    if (!is_finite_f64(total_discharges)) return 7;
+    check_all_finite_or_exit(hosp_out, (size_t)(H * hosp_stride));
+    check_all_finite_or_exit(pair_out, (size_t)(P * pair_stride));
+
     size_t hosp_bytes = (size_t)(H * hosp_stride) * sizeof(double);
     size_t pids_bytes = (size_t)(P * 2ULL) * sizeof(uint32_t);
     size_t pflg_bytes = (size_t)P * sizeof(uint64_t);
@@ -490,7 +520,8 @@ int main(int argc, char **argv) {
         memcpy(out_buf + woff, pair_out, pout_bytes);
     }
 
-    write_all_or_exit(out_path, out_buf, total_out);
+    write_all_checked_or_exit(out_path, out_buf, total_out, st_in.st_dev, st_in.st_ino);
+    close(fd);
     printf("hospwtp_ok H=%llu Z=%llu M=%llu P=%llu ftc=%llu wtp=%llu ticks=%llu cntfrq=%llu ns=%llu\n",
            (unsigned long long)H, (unsigned long long)Z, (unsigned long long)M,
            (unsigned long long)P, (unsigned long long)n_ftc, (unsigned long long)n_wtp,

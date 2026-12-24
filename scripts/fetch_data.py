@@ -39,6 +39,15 @@ RAW_INFO_GZ = RAW_DIR / "Hospital_General_Information_2.csv.gz"
 DERIVED_HOSPITALS = DATA_DIR / "cms_hospitals_2026.csv"
 DERIVED_HSAF = DATA_DIR / "cms_hsaf_2025_acute.csv"
 
+REQUIRED_PINNED_FILES = frozenset(
+    {
+        "data/raw/Hospital_Service_Area_2025.csv.gz",
+        "data/raw/Hospital_General_Information_2.csv.gz",
+        "data/cms_hospitals_2026.csv",
+        "data/cms_hsaf_2025_acute.csv",
+    }
+)
+
 INCLUDED_HOSPITAL_TYPES = (
     "Acute Care Hospitals",
     "Critical Access Hospitals",
@@ -65,50 +74,24 @@ def _download(url: str) -> bytes:
         return resp.read()
 
 
-def _write_lf_csv(path: pathlib.Path, fieldnames: list[str], rows: list[dict]) -> None:
+def _serialize_lf_csv(fieldnames: list[str], rows: list[dict]) -> bytes:
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=fieldnames, lineterminator="\n")
     writer.writeheader()
     writer.writerows(rows)
     raw = buf.getvalue().encode("utf-8")
-    assert b"\r" not in raw, f"Unexpected CR in {path}"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(raw)
+    assert b"\r" not in raw, "Unexpected CR in generated CSV"
+    return raw
 
 
-def build_dataset(*, download: bool = False) -> int:
-    RAW_DIR.mkdir(parents=True, exist_ok=True)
-    raw_hsaf_csv = RAW_DIR / "Hospital_Service_Area_2025.csv"
-    raw_info_csv = RAW_DIR / "Hospital_General_Information_2.csv"
-
-    if download:
-        print(f"Downloading CMS Hospital Service Area 2025: {HSAF_URL}")
-        hsaf_bytes = _download(HSAF_URL)
-        print(f"Downloading CMS Hospital General Information: {HOSP_INFO_URL}")
-        info_bytes = _download(HOSP_INFO_URL)
-        RAW_HSAF_GZ.write_bytes(_gzip_deterministic(hsaf_bytes))
-        RAW_INFO_GZ.write_bytes(_gzip_deterministic(info_bytes))
-    elif raw_hsaf_csv.exists() and raw_info_csv.exists():
-        hsaf_bytes = raw_hsaf_csv.read_bytes()
-        info_bytes = raw_info_csv.read_bytes()
-        RAW_HSAF_GZ.write_bytes(_gzip_deterministic(hsaf_bytes))
-        RAW_INFO_GZ.write_bytes(_gzip_deterministic(info_bytes))
-    elif RAW_HSAF_GZ.exists() and RAW_INFO_GZ.exists():
-        hsaf_bytes = gzip.decompress(RAW_HSAF_GZ.read_bytes())
-        info_bytes = gzip.decompress(RAW_INFO_GZ.read_bytes())
-    else:
-        print("ERROR: No local raw files found. Run with --refresh to download from data.cms.gov.", file=sys.stderr)
-        return 1
-
-    # 1. Parse CMS Hospital General Information (General Acute Care + Critical Access Hospitals)
+def _derive_from_raw(hsaf_bytes: bytes, info_bytes: bytes) -> tuple[bytes, bytes, dict]:
+    """Deterministically derive acute/CAH hospital catalog & HSAF CSV bytes + summary stats."""
     info_raw_count = 0
     acute_info: dict[str, dict[str, str]] = {}
-    type_counts: dict[str, int] = defaultdict(int)
     reader_info = csv.DictReader(io.StringIO(info_bytes.decode("utf-8-sig")))
     for row in reader_info:
         info_raw_count += 1
         htype = row["Hospital Type"].strip()
-        type_counts[htype] += 1
         if htype not in INCLUDED_HOSPITAL_TYPES:
             continue
         fid = row["Facility ID"].strip().zfill(6)
@@ -124,7 +107,6 @@ def build_dataset(*, download: bool = False) -> int:
             "overall_rating": row["Hospital overall rating"].strip(),
         }
 
-    # 2. Parse CMS Hospital Service Area 2025 (unsuppressed valid 5-digit ZIP rows matched to Acute + CAH)
     hsaf_raw_rows = 0
     hsaf_unsupp_rows = 0
     zip_entries: dict[str, list[tuple[str, int, int, float]]] = defaultdict(list)
@@ -150,7 +132,6 @@ def build_dataset(*, download: bool = False) -> int:
         zip_entries[z].append((fid, cases, days, charges))
         active_fids.add(fid)
 
-    # Deterministic dense indexing: hospitals sorted by facility_id, ZIPs sorted lexicographically
     sorted_fids = sorted(active_fids)
     fid_to_idx = {fid: i for i, fid in enumerate(sorted_fids)}
     sorted_zips = sorted(zip_entries.keys())
@@ -190,8 +171,7 @@ def build_dataset(*, download: bool = False) -> int:
                 }
             )
 
-    _write_lf_csv(
-        DERIVED_HOSPITALS,
+    hosp_csv_bytes = _serialize_lf_csv(
         [
             "hosp_idx",
             "facility_id",
@@ -206,8 +186,7 @@ def build_dataset(*, download: bool = False) -> int:
         ],
         hosp_rows,
     )
-    _write_lf_csv(
-        DERIVED_HSAF,
+    hsaf_csv_bytes = _serialize_lf_csv(
         [
             "zip_idx",
             "zip_code",
@@ -219,6 +198,49 @@ def build_dataset(*, download: bool = False) -> int:
         ],
         hsaf_rows,
     )
+    stats = {
+        "info_raw_count": info_raw_count,
+        "hsaf_raw_rows": hsaf_raw_rows,
+        "hsaf_unsupp_rows": hsaf_unsupp_rows,
+        "n_rows": len(hsaf_rows),
+        "n_zips": len(sorted_zips),
+        "n_hospitals": len(sorted_fids),
+        "n_mono_zips": n_mono_zips,
+        "n_pairs": len(unique_pairs),
+        "n_coocc": n_coocc,
+        "total_discharges": total_discharges,
+    }
+    return hosp_csv_bytes, hsaf_csv_bytes, stats
+
+
+def build_dataset(*, download: bool = False) -> int:
+    RAW_DIR.mkdir(parents=True, exist_ok=True)
+    raw_hsaf_csv = RAW_DIR / "Hospital_Service_Area_2025.csv"
+    raw_info_csv = RAW_DIR / "Hospital_General_Information_2.csv"
+
+    if download:
+        print(f"Downloading CMS Hospital Service Area 2025: {HSAF_URL}")
+        hsaf_bytes = _download(HSAF_URL)
+        print(f"Downloading CMS Hospital General Information: {HOSP_INFO_URL}")
+        info_bytes = _download(HOSP_INFO_URL)
+        RAW_HSAF_GZ.write_bytes(_gzip_deterministic(hsaf_bytes))
+        RAW_INFO_GZ.write_bytes(_gzip_deterministic(info_bytes))
+    elif raw_hsaf_csv.exists() and raw_info_csv.exists():
+        hsaf_bytes = raw_hsaf_csv.read_bytes()
+        info_bytes = raw_info_csv.read_bytes()
+        RAW_HSAF_GZ.write_bytes(_gzip_deterministic(hsaf_bytes))
+        RAW_INFO_GZ.write_bytes(_gzip_deterministic(info_bytes))
+    elif RAW_HSAF_GZ.exists() and RAW_INFO_GZ.exists():
+        hsaf_bytes = gzip.decompress(RAW_HSAF_GZ.read_bytes())
+        info_bytes = gzip.decompress(RAW_INFO_GZ.read_bytes())
+    else:
+        print("ERROR: No local raw files found. Run with --refresh to download from data.cms.gov.", file=sys.stderr)
+        return 1
+
+    hosp_csv_bytes, hsaf_csv_bytes, stats = _derive_from_raw(hsaf_bytes, info_bytes)
+    DERIVED_HOSPITALS.parent.mkdir(parents=True, exist_ok=True)
+    DERIVED_HOSPITALS.write_bytes(hosp_csv_bytes)
+    DERIVED_HSAF.write_bytes(hsaf_csv_bytes)
 
     pinned_files = [
         RAW_HSAF_GZ,
@@ -244,24 +266,24 @@ def build_dataset(*, download: bool = False) -> int:
                 "url": HSAF_URL,
                 "uncompressed_bytes": len(hsaf_bytes),
                 "uncompressed_sha256": _sha256_bytes(hsaf_bytes),
-                "raw_rows_total": hsaf_raw_rows,
-                "unsuppressed_rows_total": hsaf_unsupp_rows,
-                "acute_cah_valid_zip_rows": len(hsaf_rows),
-                "n_zips": len(sorted_zips),
-                "n_hospitals": len(sorted_fids),
-                "n_monopoly_zips": n_mono_zips,
-                "n_overlapping_pairs": len(unique_pairs),
-                "n_pair_zip_cooccurrences": n_coocc,
-                "total_discharges": total_discharges,
+                "raw_rows_total": stats["hsaf_raw_rows"],
+                "unsuppressed_rows_total": stats["hsaf_unsupp_rows"],
+                "acute_cah_valid_zip_rows": stats["n_rows"],
+                "n_zips": stats["n_zips"],
+                "n_hospitals": stats["n_hospitals"],
+                "n_monopoly_zips": stats["n_mono_zips"],
+                "n_overlapping_pairs": stats["n_pairs"],
+                "n_pair_zip_cooccurrences": stats["n_coocc"],
+                "total_discharges": stats["total_discharges"],
             },
             "cms_hospital_general_info": {
                 "title": "CMS Hospital General Information (Provider Data Catalog xubh-q36u, modified 2026-10-26)",
                 "url": HOSP_INFO_URL,
                 "uncompressed_bytes": len(info_bytes),
                 "uncompressed_sha256": _sha256_bytes(info_bytes),
-                "raw_facilities_total": info_raw_count,
+                "raw_facilities_total": stats["info_raw_count"],
                 "included_types": list(INCLUDED_HOSPITAL_TYPES),
-                "matched_active_hospitals": len(sorted_fids),
+                "matched_active_hospitals": stats["n_hospitals"],
             },
         },
         "files": files_meta,
@@ -269,12 +291,16 @@ def build_dataset(*, download: bool = False) -> int:
     manifest_bytes = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
     MANIFEST_PATH.write_bytes(manifest_bytes)
     print(
-        f"Built pinned CMS 2025 HSAF dataset: H={len(sorted_fids):,} hospitals, "
-        f"Z={len(sorted_zips):,} ZIPs, M={len(hsaf_rows):,} rows, "
-        f"P={len(unique_pairs):,} overlapping pairs, E={n_coocc:,} co-occurrences, "
-        f"{total_discharges:,} Medicare inpatient discharges."
+        f"Built pinned CMS 2025 HSAF dataset: H={stats['n_hospitals']:,} hospitals, "
+        f"Z={stats['n_zips']:,} ZIPs, M={stats['n_rows']:,} rows, "
+        f"P={stats['n_pairs']:,} overlapping pairs, E={stats['n_coocc']:,} co-occurrences, "
+        f"{stats['total_discharges']:,} Medicare inpatient discharges."
     )
     return 0
+
+
+def _is_sha256_hex(val: object) -> bool:
+    return isinstance(val, str) and len(val) == 64 and all(c in "0123456789abcdef" for c in val)
 
 
 def verify_manifest() -> int:
@@ -291,12 +317,53 @@ def verify_manifest() -> int:
         print(f"FAIL: corrupt manifest JSON: {exc}", file=sys.stderr)
         return 1
 
-    files = manifest.get("files")
-    if not isinstance(files, dict) or len(files) < 4:
-        print("FAIL: manifest `files` section missing or empty (fail-closed)", file=sys.stderr)
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
+        print("FAIL: manifest schema_version missing or invalid", file=sys.stderr)
+        return 1
+    if not isinstance(manifest.get("generated_utc"), str) or not manifest["generated_utc"]:
+        print("FAIL: manifest generated_utc missing", file=sys.stderr)
         return 1
 
-    for rel, meta in files.items():
+    # 1. Enforce mandatory provenance metadata
+    sources = manifest.get("sources")
+    if not isinstance(sources, dict):
+        print("FAIL: manifest `sources` section missing", file=sys.stderr)
+        return 1
+    hsaf_src = sources.get("cms_hsaf_2025")
+    info_src = sources.get("cms_hospital_general_info")
+    if not isinstance(hsaf_src, dict) or not isinstance(info_src, dict):
+        print("FAIL: manifest missing required cms_hsaf_2025 or cms_hospital_general_info provenance", file=sys.stderr)
+        return 1
+    for sname, srec in (("cms_hsaf_2025", hsaf_src), ("cms_hospital_general_info", info_src)):
+        if not isinstance(srec.get("title"), str) or not srec["title"]:
+            print(f"FAIL: provenance title missing for {sname}", file=sys.stderr)
+            return 1
+        url = srec.get("url")
+        if not isinstance(url, str) or not url.startswith("https://data.cms.gov/"):
+            print(f"FAIL: invalid provenance URL for {sname}: {url!r}", file=sys.stderr)
+            return 1
+        if not isinstance(srec.get("uncompressed_bytes"), int) or srec["uncompressed_bytes"] <= 0:
+            print(f"FAIL: invalid uncompressed_bytes for {sname}", file=sys.stderr)
+            return 1
+        if not _is_sha256_hex(srec.get("uncompressed_sha256")):
+            print(f"FAIL: invalid uncompressed_sha256 for {sname}", file=sys.stderr)
+            return 1
+
+    # 2. Enforce EXACT required 4-file inventory (no swaps, no missing files, no extras)
+    files = manifest.get("files")
+    if not isinstance(files, dict) or set(files.keys()) != REQUIRED_PINNED_FILES:
+        print(
+            f"FAIL: manifest `files` must match exact required 4-file inventory {sorted(REQUIRED_PINNED_FILES)}",
+            file=sys.stderr,
+        )
+        return 1
+
+    raw_blobs: dict[str, bytes] = {}
+    for rel in sorted(REQUIRED_PINNED_FILES):
+        meta = files[rel]
+        if not isinstance(meta, dict):
+            print(f"FAIL: corrupt file entry for {rel}", file=sys.stderr)
+            return 1
         p = ROOT / rel
         if not p.exists():
             print(f"FAIL: pinned file missing: {rel}", file=sys.stderr)
@@ -306,27 +373,66 @@ def verify_manifest() -> int:
             print(f"FAIL: byte-size mismatch on {rel}: {len(data)} != {meta.get('bytes')}", file=sys.stderr)
             return 1
         digest = _sha256_bytes(data)
-        if digest != meta.get("sha256"):
+        if not _is_sha256_hex(meta.get("sha256")) or digest != meta["sha256"]:
             print(f"FAIL: SHA-256 mismatch on {rel}: {digest} != {meta.get('sha256')}", file=sys.stderr)
             return 1
         if p.suffix in {".csv", ".json"} and b"\r" in data:
             print(f"FAIL: CRLF line ending detected in {rel}", file=sys.stderr)
             return 1
+        raw_blobs[rel] = data
 
-    src = manifest.get("sources", {}).get("cms_hsaf_2025", {})
+    # 3. Decompress raw .csv.gz archives and verify uncompressed bytes + SHA-256
+    try:
+        hsaf_bytes = gzip.decompress(raw_blobs["data/raw/Hospital_Service_Area_2025.csv.gz"])
+        info_bytes = gzip.decompress(raw_blobs["data/raw/Hospital_General_Information_2.csv.gz"])
+    except Exception as exc:
+        print(f"FAIL: failed to decompress raw CMS archives: {exc}", file=sys.stderr)
+        return 1
+
+    if len(hsaf_bytes) != hsaf_src["uncompressed_bytes"] or _sha256_bytes(hsaf_bytes) != hsaf_src["uncompressed_sha256"]:
+        print("FAIL: uncompressed HSAF CSV bytes/SHA-256 mismatch against manifest", file=sys.stderr)
+        return 1
+    if len(info_bytes) != info_src["uncompressed_bytes"] or _sha256_bytes(info_bytes) != info_src["uncompressed_sha256"]:
+        print("FAIL: uncompressed Hospital General Info CSV bytes/SHA-256 mismatch against manifest", file=sys.stderr)
+        return 1
+
+    # 4. Byte-for-byte deterministic re-derivation check of both derived CSVs + manifest counts
+    expected_hosp_csv, expected_hsaf_csv, stats = _derive_from_raw(hsaf_bytes, info_bytes)
+    if raw_blobs["data/cms_hospitals_2026.csv"] != expected_hosp_csv:
+        print("FAIL: data/cms_hospitals_2026.csv does not match deterministic re-derivation from raw archive", file=sys.stderr)
+        return 1
+    if raw_blobs["data/cms_hsaf_2025_acute.csv"] != expected_hsaf_csv:
+        print("FAIL: data/cms_hsaf_2025_acute.csv does not match deterministic re-derivation from raw archive", file=sys.stderr)
+        return 1
+    for field, actual in (
+        ("raw_rows_total", stats["hsaf_raw_rows"]),
+        ("unsuppressed_rows_total", stats["hsaf_unsupp_rows"]),
+        ("acute_cah_valid_zip_rows", stats["n_rows"]),
+        ("n_zips", stats["n_zips"]),
+        ("n_hospitals", stats["n_hospitals"]),
+        ("n_monopoly_zips", stats["n_mono_zips"]),
+        ("n_overlapping_pairs", stats["n_pairs"]),
+        ("n_pair_zip_cooccurrences", stats["n_coocc"]),
+        ("total_discharges", stats["total_discharges"]),
+    ):
+        if hsaf_src.get(field) != actual:
+            print(f"FAIL: manifest cms_hsaf_2025.{field} mismatch: {hsaf_src.get(field)} != {actual}", file=sys.stderr)
+            return 1
+
     print(
-        f"OK manifest verified ({len(files)} pinned files): "
-        f"H={src.get('n_hospitals', 0):,}, Z={src.get('n_zips', 0):,}, "
-        f"M={src.get('acute_cah_valid_zip_rows', 0):,}, P={src.get('n_overlapping_pairs', 0):,} pairs."
+        f"OK manifest verified (exact 4 pinned files + uncompressed archives + byte-for-byte CSV re-derivation): "
+        f"H={stats['n_hospitals']:,}, Z={stats['n_zips']:,}, "
+        f"M={stats['n_rows']:,}, P={stats['n_pairs']:,} pairs."
     )
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify or refresh pinned CMS HSAF 2025 datasets.")
-    parser.add_argument("--verify", action="store_true", help="Read-only verification of data/manifest.json (default)")
-    parser.add_argument("--refresh", action="store_true", help="Download fresh files from data.cms.gov and rebuild")
-    parser.add_argument("--rebuild-local", action="store_true", help="Rebuild derived CSVs & manifest from local raw files")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--verify", action="store_true", help="Read-only verification of data/manifest.json (default)")
+    mode_group.add_argument("--refresh", action="store_true", help="Download fresh files from data.cms.gov and rebuild")
+    mode_group.add_argument("--rebuild-local", action="store_true", help="Rebuild derived CSVs & manifest from local raw files")
     args = parser.parse_args()
 
     if args.refresh:

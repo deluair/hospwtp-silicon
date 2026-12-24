@@ -8,5 +8,4 @@ build/
 *.o
 *.tmp
 .DS_Store
-uv.lock
 data/raw/*.csv
