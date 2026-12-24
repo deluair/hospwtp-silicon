@@ -1,0 +1,500 @@
+/* Matched Scalar-C baseline for hospwtp-silicon (Capps-Dranove-Satterthwaite WTP + Diversion + HHI).
+ * Compiled with `-O3 -fno-tree-vectorize -fno-slp-vectorize -Wall -Wextra -Werror`.
+ * Exact same input/output binary format, validation/exit codes, hash table, and timer boundaries.
+ */
+
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#if defined(__APPLE__) && !defined(__aarch64__)
+#include <mach/mach_time.h>
+#endif
+
+static const uint64_t IN_MAGIC_U64 = 0x4950545750534F48ULL;  /* "HOSPWTPI" */
+static const uint64_t OUT_MAGIC_U64 = 0x4F50545750534F48ULL; /* "HOSPWTPO" */
+
+static const uint32_t MAX_H = 1000000U;
+static const uint32_t MAX_Z = 1000000U;
+static const uint32_t MAX_M = 20000000U;
+static const uint32_t MAX_C = 8U;
+static const uint32_t MAX_LN_M = 10000000U;
+static const uint64_t MAX_E = 50000000ULL;
+
+typedef struct __attribute__((packed)) {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t mode;
+    uint32_t H;
+    uint32_t Z;
+    uint32_t M;
+    uint32_t C;
+    double wtp_thresh_pct;
+    double hhi_post_thresh;
+    double dhhi_thresh;
+    uint64_t reserved;
+} InHeader;
+
+typedef struct __attribute__((packed)) {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t mode;
+    uint32_t H;
+    uint32_t Z;
+    uint32_t M;
+    uint32_t C;
+    uint64_t P;
+    uint64_t E;
+    uint64_t ticks;
+    uint64_t cntfrq_hz;
+    uint64_t n_ftc_flagged;
+    uint64_t n_wtp_flagged;
+    uint64_t n_both_flagged;
+    uint64_t n_mono_zips;
+    double total_discharges;
+    uint64_t hosp_stride;
+    uint64_t pair_stride;
+    uint64_t reserved;
+} OutHeader;
+
+typedef struct {
+    uint64_t key;
+    uint32_t idx;
+    uint32_t pad;
+} HashSlot;
+
+static inline int is_finite_f64(double x) {
+    uint64_t bits = 0;
+    memcpy(&bits, &x, sizeof(bits));
+    return ((bits >> 52) & 0x7FFULL) != 0x7FFULL;
+}
+
+static inline uint64_t read_ticks(void) {
+#if defined(__aarch64__)
+    uint64_t val = 0;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(val) :: "memory");
+    return val;
+#elif defined(__APPLE__)
+    return mach_absolute_time();
+#else
+    return 0;
+#endif
+}
+
+static inline uint64_t read_cntfrq(void) {
+#if defined(__aarch64__)
+    uint64_t val = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(val));
+    return val;
+#elif defined(__APPLE__)
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    return (1000000000ULL * (uint64_t)tb.denom) / (uint64_t)tb.numer;
+#else
+    return 1000000000ULL;
+#endif
+}
+
+static inline uint64_t ticks_to_ns(uint64_t ticks, uint64_t freq) {
+    if (freq == 0) return 0;
+    return (ticks / freq) * 1000000000ULL + ((ticks % freq) * 1000000000ULL) / freq;
+}
+
+static void *alloc_anon(size_t bytes) {
+    if (bytes == 0) bytes = 4096;
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) exit(6);
+    return p;
+}
+
+static void write_all_or_exit(const char *path, const void *buf, size_t len) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) exit(4);
+    const uint8_t *ptr = (const uint8_t *)buf;
+    size_t rem = len;
+    while (rem > 0) {
+        ssize_t n = write(fd, ptr, rem);
+        if (n <= 0) {
+            close(fd);
+            exit(5);
+        }
+        ptr += (size_t)n;
+        rem -= (size_t)n;
+    }
+    close(fd);
+}
+
+static inline uint32_t ht_find_or_insert(
+    HashSlot *ht,
+    uint64_t mask,
+    unsigned shift,
+    uint64_t key,
+    uint32_t *pair_ids_out,
+    uint64_t *P_ptr
+) {
+    uint64_t h = (key ^ (key >> 32)) * 0x9E3779B97F4A7C15ULL;
+    uint64_t slot = (h >> shift) & mask;
+    for (;;) {
+        uint64_t k = ht[slot].key;
+        if (k == key) {
+            return ht[slot].idx;
+        }
+        if (k == 0) {
+            uint32_t pid = (uint32_t)(*P_ptr);
+            (*P_ptr)++;
+            ht[slot].key = key;
+            ht[slot].idx = pid;
+            pair_ids_out[2ULL * pid] = (uint32_t)(key >> 32);
+            pair_ids_out[2ULL * pid + 1ULL] = (uint32_t)(key & 0xFFFFFFFFULL);
+            return pid;
+        }
+        slot = (slot + 1ULL) & mask;
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3) return 1;
+    const char *in_path = argv[1];
+    const char *out_path = argv[2];
+
+    int fd = open(in_path, O_RDONLY);
+    if (fd < 0) return 2;
+    struct stat st_in;
+    if (fstat(fd, &st_in) != 0) {
+        close(fd);
+        return 2;
+    }
+    off_t fsize_off = lseek(fd, 0, SEEK_END);
+    if (fsize_off < (off_t)sizeof(InHeader)) {
+        close(fd);
+        return 2;
+    }
+    size_t fsize = (size_t)fsize_off;
+
+    /* Input == output aliasing guard before any O_TRUNC */
+    if (strcmp(in_path, out_path) == 0) {
+        close(fd);
+        return 4;
+    }
+    struct stat st_out;
+    if (stat(out_path, &st_out) == 0) {
+        if (st_out.st_dev == st_in.st_dev && st_out.st_ino == st_in.st_ino) {
+            close(fd);
+            return 4;
+        }
+    }
+
+    const uint8_t *in_buf = (const uint8_t *)mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (in_buf == MAP_FAILED) return 2;
+
+    InHeader hdr;
+    memcpy(&hdr, in_buf, sizeof(InHeader));
+    if (hdr.magic != IN_MAGIC_U64 || hdr.version != 1U || hdr.reserved != 0ULL) return 3;
+
+    uint64_t freq = read_cntfrq();
+
+    if (hdr.mode == 1U) {
+        if (hdr.H != 0U || hdr.Z != 0U || hdr.C != 0U || hdr.M == 0U || hdr.M > MAX_LN_M) return 3;
+        size_t expected = sizeof(InHeader) + (size_t)hdr.M * sizeof(double);
+        if (fsize != expected) return 3;
+        const double *x = (const double *)(in_buf + sizeof(InHeader));
+        for (uint32_t m = 0; m < hdr.M; m++) {
+            if (!is_finite_f64(x[m]) || !(x[m] > 0.0)) return 7;
+        }
+        size_t out_bytes = sizeof(OutHeader) + (size_t)hdr.M * sizeof(double);
+        uint8_t *out_buf = (uint8_t *)alloc_anon(out_bytes);
+        double *y = (double *)(out_buf + sizeof(OutHeader));
+
+        uint64_t t0 = read_ticks();
+        for (uint32_t m = 0; m < hdr.M; m++) {
+            y[m] = log(x[m]);
+        }
+        uint64_t t1 = read_ticks();
+        uint64_t ticks = t1 - t0;
+
+        OutHeader oh;
+        memset(&oh, 0, sizeof(oh));
+        oh.magic = OUT_MAGIC_U64;
+        oh.version = 1U;
+        oh.mode = 1U;
+        oh.M = hdr.M;
+        oh.ticks = ticks;
+        oh.cntfrq_hz = freq;
+        memcpy(out_buf, &oh, sizeof(oh));
+        write_all_or_exit(out_path, out_buf, out_bytes);
+        printf("hospwtp_ln_ok M=%u ticks=%llu cntfrq=%llu ns=%llu\n",
+               hdr.M, (unsigned long long)ticks, (unsigned long long)freq,
+               (unsigned long long)ticks_to_ns(ticks, freq));
+        return 0;
+    }
+
+    if (hdr.mode != 0U) return 3;
+    if (hdr.H == 0U || hdr.H > MAX_H || hdr.Z == 0U || hdr.Z > MAX_Z ||
+        hdr.M == 0U || hdr.M > MAX_M || hdr.C == 0U || hdr.C > MAX_C) {
+        return 3;
+    }
+
+    size_t zip_off_bytes = (((size_t)hdr.Z + 1U) * 4U + 7U) & ~7ULL;
+    size_t row_hosp_bytes = ((size_t)hdr.M * 4U + 7U) & ~7ULL;
+    size_t expected = sizeof(InHeader) + (size_t)hdr.C * 8U + zip_off_bytes + row_hosp_bytes + (size_t)hdr.M * 8U;
+    if (fsize != expected) return 3;
+
+    if (!is_finite_f64(hdr.wtp_thresh_pct) || !(hdr.wtp_thresh_pct >= 0.0) ||
+        !is_finite_f64(hdr.hhi_post_thresh) || !(hdr.hhi_post_thresh >= 0.0) ||
+        !is_finite_f64(hdr.dhhi_thresh) || !(hdr.dhhi_thresh >= 0.0)) {
+        return 7;
+    }
+
+    size_t off = sizeof(InHeader);
+    const double *s_cap = (const double *)(in_buf + off);
+    off += (size_t)hdr.C * 8U;
+    const uint32_t *zip_off = (const uint32_t *)(in_buf + off);
+    off += zip_off_bytes;
+    const uint32_t *row_hosp = (const uint32_t *)(in_buf + off);
+    off += row_hosp_bytes;
+    const double *row_cases = (const double *)(in_buf + off);
+
+    for (uint32_t c = 0; c < hdr.C; c++) {
+        if (!is_finite_f64(s_cap[c]) || !(s_cap[c] > 0.0) || !(s_cap[c] < 1.0)) return 7;
+    }
+    if (zip_off[0] != 0U || zip_off[hdr.Z] != hdr.M) return 7;
+
+    uint64_t E = 0;
+    for (uint32_t z = 0; z < hdr.Z; z++) {
+        uint32_t s0 = zip_off[z];
+        uint32_t s1 = zip_off[z + 1U];
+        if (s1 <= s0 || s1 > hdr.M) return 7;
+        uint64_t k = (uint64_t)(s1 - s0);
+        E += (k * (k - 1ULL)) / 2ULL;
+        if (E > MAX_E) return 3;
+        uint32_t prev_h = 0;
+        for (uint32_t m = s0; m < s1; m++) {
+            uint32_t h = row_hosp[m];
+            if (h >= hdr.H) return 7;
+            if (m > s0 && h <= prev_h) return 7;
+            prev_h = h;
+            double q = row_cases[m];
+            if (!is_finite_f64(q) || !(q > 0.0)) return 7;
+        }
+    }
+
+    /* Workspace allocation strictly outside timer */
+    uint64_t H = hdr.H;
+    uint64_t Z = hdr.Z;
+    uint64_t M = hdr.M;
+    uint64_t C = hdr.C;
+    uint64_t hosp_stride = 2ULL + C;
+    uint64_t pair_stride = 6ULL + 2ULL * C;
+
+    uint64_t max_pairs_h = (H * (H - 1ULL)) / 2ULL;
+    uint64_t P_cap = (E < max_pairs_h) ? E : max_pairs_h;
+    uint64_t T = 16ULL;
+    unsigned log2_T = 4U;
+    uint64_t target_T = (P_cap * 2ULL > 16ULL) ? (P_cap * 2ULL) : 16ULL;
+    while (T < target_T) {
+        T <<= 1;
+        log2_T++;
+    }
+    uint64_t ht_mask = T - 1ULL;
+    unsigned ht_shift = 64U - log2_T;
+
+    double *row_N = (double *)alloc_anon(M * sizeof(double));
+    double *row_s = (double *)alloc_anon(M * sizeof(double));
+    double *hosp_hhi_num = (double *)alloc_anon(H * sizeof(double));
+    double *hosp_out = (double *)alloc_anon(H * hosp_stride * sizeof(double));
+    HashSlot *ht = (HashSlot *)alloc_anon(T * sizeof(HashSlot));
+    uint32_t *pair_ids = (uint32_t *)alloc_anon((P_cap > 0 ? P_cap : 1ULL) * 2ULL * sizeof(uint32_t));
+    uint64_t *pair_flags = (uint64_t *)alloc_anon((P_cap > 0 ? P_cap : 1ULL) * sizeof(uint64_t));
+    double *pair_out = (double *)alloc_anon((P_cap > 0 ? P_cap : 1ULL) * pair_stride * sizeof(double));
+
+    /* ================= TIMED COMPUTE REGION ================= */
+    uint64_t t0 = read_ticks();
+
+    /* Pass 1A: ZIP totals, shares, ZIP HHI, hospital Q_h and HHI_num_h */
+    double total_discharges = 0.0;
+    uint64_t n_mono_zips = 0;
+    for (uint64_t z = 0; z < Z; z++) {
+        uint32_t s0 = zip_off[z];
+        uint32_t s1 = zip_off[z + 1U];
+        if (s1 - s0 == 1U) n_mono_zips++;
+        double N_z = 0.0;
+        for (uint32_t m = s0; m < s1; m++) {
+            N_z += row_cases[m];
+        }
+        total_discharges += N_z;
+        double inv_N = 1.0 / N_z;
+        double sum_s2 = 0.0;
+        for (uint32_t m = s0; m < s1; m++) {
+            double s = row_cases[m] * inv_N;
+            row_N[m] = N_z;
+            row_s[m] = s;
+            sum_s2 += s * s;
+        }
+        double hhi_z = 10000.0 * sum_s2;
+        for (uint32_t m = s0; m < s1; m++) {
+            uint32_t h = row_hosp[m];
+            double q = row_cases[m];
+            hosp_out[h * hosp_stride + 0ULL] += q;
+            hosp_hhi_num[h] += q * hhi_z;
+        }
+    }
+    for (uint64_t h = 0; h < H; h++) {
+        double qh = hosp_out[h * hosp_stride + 0ULL];
+        hosp_out[h * hosp_stride + 1ULL] = (qh > 0.0) ? (hosp_hhi_num[h] / qh) : 0.0;
+    }
+
+    /* Pass 1B: Standalone Hospital WTP across all C monopoly share caps */
+    for (uint64_t c = 0; c < C; c++) {
+        double sc = s_cap[c];
+        for (uint64_t m = 0; m < M; m++) {
+            double s = row_s[m];
+            double seff = (s < sc) ? s : sc;
+            double wtp = -row_N[m] * log(1.0 - seff);
+            uint32_t h = row_hosp[m];
+            hosp_out[h * hosp_stride + 2ULL + c] += wtp;
+        }
+    }
+
+    /* Pass 2A: All-overlapping-pairs ZIP-by-ZIP co-occurrence screening sweep */
+    uint64_t P = 0;
+    for (uint64_t z = 0; z < Z; z++) {
+        uint32_t s0 = zip_off[z];
+        uint32_t s1 = zip_off[z + 1U];
+        if (s1 - s0 < 2U) continue;
+        double N_z = row_N[s0];
+        double neg_N = -N_z;
+        for (uint32_t i = s0; i + 1U < s1; i++) {
+            uint32_t a = row_hosp[i];
+            double qa = row_cases[i];
+            double sa = row_s[i];
+            double inv_1msa = 1.0 / (1.0 - sa);
+            uint64_t key_hi = ((uint64_t)a) << 32;
+
+            for (uint32_t j = i + 1U; j < s1; j++) {
+                uint32_t b = row_hosp[j];
+                uint64_t key = key_hi | (uint64_t)b;
+                uint32_t pid = ht_find_or_insert(ht, ht_mask, ht_shift, key, pair_ids, &P);
+                double *po = pair_out + (uint64_t)pid * pair_stride;
+
+                double qb = row_cases[j];
+                double sb = row_s[j];
+                double prod = sa * sb;
+                double N_prod = N_z * prod;
+                po[0] += N_prod * inv_1msa;
+                po[1] += N_prod / (1.0 - sb);
+                po[3] += (qa + qb) * (20000.0 * prod);
+                po[5] += 1.0;
+
+                double sum_s = sa + sb;
+                for (uint64_t c = 0; c < C; c++) {
+                    double sc = s_cap[c];
+                    double sum_eff = (sum_s < sc) ? sum_s : sc;
+                    double sa_eff = (sa < sc) ? sa : sc;
+                    double sb_eff = (sb < sc) ? sb : sc;
+                    double ratio = (1.0 - sum_eff) / ((1.0 - sa_eff) * (1.0 - sb_eff));
+                    po[6ULL + c] += neg_N * log(ratio);
+                }
+            }
+        }
+    }
+
+    /* Pass 2B: Finalize all P pairs + FTC/DOJ 2023 Merger Guidelines screening flags */
+    uint64_t n_ftc = 0;
+    uint64_t n_wtp = 0;
+    uint64_t n_both = 0;
+    uint64_t c_ref = (C > 1ULL) ? 1ULL : 0ULL;
+
+    for (uint64_t p = 0; p < P; p++) {
+        uint32_t a = pair_ids[2ULL * p];
+        uint32_t b = pair_ids[2ULL * p + 1ULL];
+        double *ha = hosp_out + (uint64_t)a * hosp_stride;
+        double *hb = hosp_out + (uint64_t)b * hosp_stride;
+        double *po = pair_out + p * pair_stride;
+
+        double Qa = ha[0];
+        double Qb = hb[0];
+        double Qab = Qa + Qb;
+        po[0] /= Qa;
+        po[1] /= Qb;
+        double pre_hhi = (hosp_hhi_num[a] + hosp_hhi_num[b]) / Qab;
+        double dhhi = po[3] / Qab;
+        double post_hhi = pre_hhi + dhhi;
+        po[2] = pre_hhi;
+        po[3] = dhhi;
+        po[4] = post_hhi;
+
+        for (uint64_t c = 0; c < C; c++) {
+            double denom_wtp = ha[2ULL + c] + hb[2ULL + c];
+            po[6ULL + C + c] = (denom_wtp > 0.0) ? (100.0 * po[6ULL + c] / denom_wtp) : 0.0;
+        }
+
+        uint64_t f_ftc = (post_hhi > hdr.hhi_post_thresh && dhhi > hdr.dhhi_thresh) ? 1ULL : 0ULL;
+        uint64_t f_wtp = (po[6ULL + C + c_ref] >= hdr.wtp_thresh_pct) ? 1ULL : 0ULL;
+        uint64_t f_both = (f_ftc & f_wtp);
+        n_ftc += f_ftc;
+        n_wtp += f_wtp;
+        n_both += f_both;
+        pair_flags[p] = f_ftc | (f_wtp << 1) | (f_both << 2);
+    }
+
+    uint64_t t1 = read_ticks();
+    uint64_t ticks = t1 - t0;
+    /* ================= END TIMED COMPUTE REGION ================= */
+
+    size_t hosp_bytes = (size_t)(H * hosp_stride) * sizeof(double);
+    size_t pids_bytes = (size_t)(P * 2ULL) * sizeof(uint32_t);
+    size_t pflg_bytes = (size_t)P * sizeof(uint64_t);
+    size_t pout_bytes = (size_t)(P * pair_stride) * sizeof(double);
+    size_t total_out = sizeof(OutHeader) + hosp_bytes + pids_bytes + pflg_bytes + pout_bytes;
+
+    uint8_t *out_buf = (uint8_t *)alloc_anon(total_out);
+    OutHeader oh;
+    memset(&oh, 0, sizeof(oh));
+    oh.magic = OUT_MAGIC_U64;
+    oh.version = 1U;
+    oh.mode = 0U;
+    oh.H = (uint32_t)H;
+    oh.Z = (uint32_t)Z;
+    oh.M = (uint32_t)M;
+    oh.C = (uint32_t)C;
+    oh.P = P;
+    oh.E = E;
+    oh.ticks = ticks;
+    oh.cntfrq_hz = freq;
+    oh.n_ftc_flagged = n_ftc;
+    oh.n_wtp_flagged = n_wtp;
+    oh.n_both_flagged = n_both;
+    oh.n_mono_zips = n_mono_zips;
+    oh.total_discharges = total_discharges;
+    oh.hosp_stride = hosp_stride;
+    oh.pair_stride = pair_stride;
+
+    size_t woff = 0;
+    memcpy(out_buf + woff, &oh, sizeof(oh));
+    woff += sizeof(oh);
+    memcpy(out_buf + woff, hosp_out, hosp_bytes);
+    woff += hosp_bytes;
+    if (pids_bytes > 0) {
+        memcpy(out_buf + woff, pair_ids, pids_bytes);
+        woff += pids_bytes;
+        memcpy(out_buf + woff, pair_flags, pflg_bytes);
+        woff += pflg_bytes;
+        memcpy(out_buf + woff, pair_out, pout_bytes);
+    }
+
+    write_all_or_exit(out_path, out_buf, total_out);
+    printf("hospwtp_ok H=%llu Z=%llu M=%llu P=%llu ftc=%llu wtp=%llu ticks=%llu cntfrq=%llu ns=%llu\n",
+           (unsigned long long)H, (unsigned long long)Z, (unsigned long long)M,
+           (unsigned long long)P, (unsigned long long)n_ftc, (unsigned long long)n_wtp,
+           (unsigned long long)ticks, (unsigned long long)freq,
+           (unsigned long long)ticks_to_ns(ticks, freq));
+    return 0;
+}

@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "generated_utc": "2026-12-24T14:50:41Z",
+  "sources": {
+    "cms_hsaf_2025": {
+      "title": "CMS Hospital Service Area (CY 2025, modified 2026-07-06)",
+      "url": "https://data.cms.gov/sites/default/files/2026-06/5c0137be-b61d-4493-af6b-63a79b4a314c/Hospital_Service_Area_2025.csv",
+      "uncompressed_bytes": 27441995,
+      "uncompressed_sha256": "5e900d1fc61aafd67459a852d208731a9b4efa9489c872079308a8025e644b19",
+      "raw_rows_total": 1175708,
+      "unsuppressed_rows_total": 151238,
+      "acute_cah_valid_zip_rows": 131835,
+      "n_zips": 28959,
+      "n_hospitals": 4245,
+      "n_monopoly_zips": 5879,
+      "n_overlapping_pairs": 48413,
+      "n_pair_zip_cooccurrences": 432352,
+      "total_discharges": 13594346
+    },
+    "cms_hospital_general_info": {
+      "title": "CMS Hospital General Information (Provider Data Catalog xubh-q36u, modified 2026-10-26)",
+      "url": "https://data.cms.gov/provider-data/sites/default/files/resources/d3bf87c5505155f549d603688414f3c6_1793059553/Hospital_General_Information_2.csv",
+      "uncompressed_bytes": 1461350,
+      "uncompressed_sha256": "ff2a82a7149975fb86348e7f901aa3bcd9f3701e8b0ecd0ab34702df193ff559",
+      "raw_facilities_total": 5435,
+      "included_types": [
+        "Acute Care Hospitals",
+        "Critical Access Hospitals"
+      ],
+      "matched_active_hospitals": 4245
+    }
+  },
+  "files": {
+    "data/raw/Hospital_Service_Area_2025.csv.gz": {
+      "bytes": 5109944,
+      "sha256": "53d63cbb0ccd806fd28981275b1353229bf51d5569cdb9712bbeaedfc5d32f77"
+    },
+    "data/raw/Hospital_General_Information_2.csv.gz": {
+      "bytes": 256103,
+      "sha256": "73396d4e696ef5384082a077e9727d5e447ccbcf9a778165ffd844f8a2896c68"
+    },
+    "data/cms_hospitals_2026.csv": {
+      "bytes": 527955,
+      "sha256": "c07cdbf33dda35e6a00311cd29cab7001e12f217308bc394cdd7a283e1ad479d"
+    },
+    "data/cms_hsaf_2025_acute.csv": {
+      "bytes": 5470252,
+      "sha256": "c50ff1c30df74bfa065f69a228cc56a341da8565d0be9d525842b8671f00e0c1"
+    }
+  }
+}
