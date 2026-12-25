@@ -49,20 +49,46 @@ echo "=== Gate 4/6: Strict pytest hygiene, safety exit codes, aliasing, ln_2d UL
 echo ""
 echo "=== Gate 5/6: Verify benchmark receipts (tied to binary SHA-256s), assets, Ruff & LF ==="
 "$PY" - <<'PY'
-import hashlib, json, pathlib
+import hashlib, json, os, pathlib, subprocess
+
 root = pathlib.Path(".")
 bench = json.loads((root / "data" / "benchmark_results.json").read_text(encoding="utf-8"))
 
-# Tie receipt binary SHA-256 hashes directly to live built binaries
+
+def _is_sha256(val: object) -> bool:
+    return isinstance(val, str) and len(val) == 64 and all(c in "0123456789abcdef" for c in val)
+
+
+# 1. Pure-Python ARM64 Mach-O emitter is bit-for-bit deterministic across all Apple Silicon hosts
+arm_live_sha = hashlib.sha256((root / "dist" / "hospwtp_arm64").read_bytes()).hexdigest()
+arm_rec = bench["binary_receipts"]["arm64"]
+assert arm_live_sha == arm_rec["sha256"], (
+    f"Receipt SHA-256 mismatch for dist/hospwtp_arm64: live={arm_live_sha} != receipt={arm_rec['sha256']}"
+)
+assert arm_rec["cntfrq_hz"] > 0
+
+# 2. Clang -mcpu=native C baselines depend on host Apple Silicon CPU & clang build:
+# enforce exact binary SHA-256 tie when host CPU + clang match the benchmark receipt, and
+# verify live executable + valid receipt metadata on other Apple Silicon hosts.
+host_cpu = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
+host_clang = subprocess.check_output(["clang", "--version"], text=True).splitlines()[0].strip()
+env = bench.get("environment", {})
+same_toolchain = host_cpu == env.get("cpu") and host_clang == env.get("clang")
+
 for key, rel in (
-    ("arm64", "dist/hospwtp_arm64"),
     ("neon_c", "build/hospwtp_c_simd"),
     ("scalar_c", "build/hospwtp_c"),
 ):
-    live_sha = hashlib.sha256((root / rel).read_bytes()).hexdigest()
-    rec_sha = bench["binary_receipts"][key]["sha256"]
-    assert live_sha == rec_sha, f"Receipt SHA-256 mismatch for {rel}: live={live_sha} != receipt={rec_sha}"
-    assert bench["binary_receipts"][key]["cntfrq_hz"] > 0
+    bin_path = root / rel
+    assert bin_path.exists() and bin_path.stat().st_size > 0 and os.access(bin_path, os.X_OK), (
+        f"Missing or non-executable compiled C baseline: {rel}"
+    )
+    rec = bench["binary_receipts"][key]
+    assert _is_sha256(rec.get("sha256")), f"Invalid receipt SHA-256 for {key}"
+    assert rec["cntfrq_hz"] > 0
+    if same_toolchain:
+        live_sha = hashlib.sha256(bin_path.read_bytes()).hexdigest()
+        assert live_sha == rec["sha256"], f"Receipt SHA-256 mismatch for {rel}: live={live_sha} != receipt={rec['sha256']}"
 
 for arr_key in ("hosp_out", "pair_out"):
     for pair_key in (
@@ -88,14 +114,21 @@ for rel in (
 ):
     raw = (root / rel).read_bytes()
     assert b"\r" not in raw, f"Non-LF line ending detected in {rel}"
-print(f"  OK benchmark_results.json (all 3 binary SHA-256s tied) + hospwtp_benchmark.png ({png.stat().st_size:,} B) + header.jpg ({jpg.stat().st_size:,} B), all LF clean")
+tie_note = (
+    "all 3 binary SHA-256s tied"
+    if same_toolchain
+    else f"dist/hospwtp_arm64 SHA-256 tied; C baselines verified live on {host_cpu} ({host_clang})"
+)
+print(f"  OK benchmark_results.json ({tie_note}) + hospwtp_benchmark.png ({png.stat().st_size:,} B) + header.jpg ({jpg.stat().st_size:,} B), all LF clean")
 PY
 if [[ -x "$ROOT/.venv/bin/ruff" ]]; then
   "$ROOT/.venv/bin/ruff" check silicon scripts tests
 elif command -v ruff >/dev/null 2>&1; then
   ruff check silicon scripts tests
+elif command -v uvx >/dev/null 2>&1; then
+  uvx ruff check silicon scripts tests
 else
-  echo "FAIL: ruff is required for Gate 5 lint check" >&2
+  echo "FAIL: ruff (or uvx) is required for Gate 5 lint check" >&2
   exit 1
 fi
 
