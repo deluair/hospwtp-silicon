@@ -306,6 +306,12 @@ class Arm64Asm:
         cc = COND[cond.lower()]
         self.emit(0x9A800000 | (_check_reg(rm) << 16) | (cc << 12) | (_check_reg(rn) << 5) | _check_reg(rd))
 
+    def cinc(self, rd: int, rn: int, cond: str) -> None:
+        """CINC Xd, Xn, cond (CSINC Xd, Xn, Xn, invert(cond))."""
+        inv_cc = COND[cond.lower()] ^ 1
+        r = _check_reg(rn)
+        self.emit(0x9A800400 | (r << 16) | (inv_cc << 12) | (r << 5) | _check_reg(rd))
+
     # ---------------- Memory (Integer, FP64 Scalar, NEON 128-bit Q) ----------------
 
     def ldr(self, rt: int, rn: int, imm_bytes: int = 0) -> None:
@@ -460,6 +466,21 @@ class Arm64Asm:
         """STR Qt, [Xn, #imm] (128-bit NEON vector store, 2x FP64)."""
         assert imm_bytes >= 0 and imm_bytes % 16 == 0 and (imm_bytes // 16) < 4096
         self.emit(0x3D800000 | ((imm_bytes // 16) << 10) | (_check_reg(rn) << 5) | _check_reg(qt))
+
+    def ldr_q_reg(self, qt: int, rn: int, rm: int) -> None:
+        """LDR Qt, [Xn, Xm] (register-offset 128-bit NEON load, unscaled byte offset in Xm)."""
+        self.emit(0x3CE06800 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(qt))
+
+    def ld1r_2d_post(self, vt: int, rn: int) -> None:
+        """LD1R {Vt.2D}, [Xn], #8 (load 64-bit scalar, replicate to 2D lanes, post-inc by 8)."""
+        self.emit(0x4DDFCC00 | (_check_reg(rn) << 5) | _check_reg(vt))
+
+    def ldp_w_post(self, wt1: int, wt2: int, rn: int, simm_bytes: int) -> None:
+        """LDP Wt1, Wt2, [Xn], #simm (post-index paired 32-bit zero-extending load)."""
+        assert simm_bytes % 4 == 0 and -256 <= simm_bytes <= 252
+        imm7 = (simm_bytes // 4) & 0x7F
+        w = 0x28C00000 | (imm7 << 15) | (_check_reg(wt2) << 10) | (_check_reg(rn) << 5) | _check_reg(wt1)
+        self.emit(w)
 
     def ldr_q_post(self, qt: int, rn: int, simm9: int) -> None:
         """LDR Qt, [Xn], #simm9 (post-increment 128-bit NEON load)."""
@@ -797,6 +818,14 @@ class Arm64Asm:
         abc = (imm8 >> 5) & 0x7
         defgh = imm8 & 0x1F
         self.emit(0x4F00E400 | (abc << 16) | (defgh << 5) | _check_reg(vd))
+
+    def movi_2d_zero(self, vd: int) -> None:
+        """MOVI Vd.2D, #0 (zero-cycle rename idiom on Apple Silicon; avoids eor.16b false dependency)."""
+        self.emit(0x6F00E400 | _check_reg(vd))
+
+    def fneg_2d(self, vd: int, vn: int) -> None:
+        """FNEG Vd.2D, Vn.2D (2-wide FP64 SIMD negate)."""
+        self.emit(0x6EE0F800 | (_check_reg(vn) << 5) | _check_reg(vd))
 
     def dup_v8h_gp(self, vd: int, rn: int) -> None:
         """DUP Vd.8H, Wn (broadcast 16-bit GP value across 8 int16 lanes)."""

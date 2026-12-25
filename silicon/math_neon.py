@@ -79,23 +79,24 @@ def emit_ln_2d_hoisted_inline(asm: Arm64Asm) -> None:
     asm.cmeq_2d_zero(1, 1)     # v1 = all-1s mask iff subnormal, else 0
     asm.fmul_2d(2, 0, 30)      # v2 = x * 2^54 (exact for subnormals -> normal)
     asm.bit_v16b(0, 2, 1)      # v0 = is_sub ? (x * 2^54) : x
+
+    # 1. Center mantissa m in [sqrt(0.5), sqrt(2)) and issue fdiv_2d as early as possible
+    asm.sub_2d(3, 0, 16)       # v3 = u = bits(x_norm) - magic (preserved for exponent k)
+    asm.and_v16b(0, 3, 17)     # v0 = u & mantissa_mask
+    asm.add_2d(0, 0, 16)       # v0 = m in [sqrt(0.5), sqrt(2))
+    asm.fsub_2d(2, 0, 18)      # v2 = m - 1
+    asm.fadd_2d(4, 0, 18)      # v4 = m + 1
+    asm.fdiv_2d(0, 2, 4)       # v0 = z = (m - 1) / (m + 1)
+
+    # 2. Extract adjusted exponent k and convert to FP64 hidden under fdiv_2d latency
     asm.sub_2d(2, 30, 18)      # v2 = bits(2^54) - bits(1.0) = (54 << 52)
     asm.and_v16b(1, 1, 2)      # v1 = is_sub ? (54 << 52) : 0
-
-    # 1. Center mantissa m in [sqrt(0.5), sqrt(2)) and extract adjusted exponent k
-    asm.sub_2d(3, 0, 16)       # v3 = u = bits(x_norm) - magic
     asm.sub_2d(4, 3, 1)        # v4 = u - (is_sub ? 54 << 52 : 0)
     asm.sshr_2d_imm(4, 4, 52)  # v4 = k = signed int64x2(u_adj >> 52)
-    asm.and_v16b(3, 3, 17)     # v3 = u & mantissa_mask
-    asm.add_2d(0, 3, 16)       # v0 = m in [sqrt(0.5), sqrt(2))
+    asm.scvtf_2d(4, 4)         # v4 = (double)k
 
-    # 2. z = (m - 1) / (m + 1), w = z^2 <= 0.02944
-    asm.fsub_2d(2, 0, 18)      # v2 = m - 1
-    asm.fadd_2d(3, 0, 18)      # v3 = m + 1
-    asm.fdiv_2d(0, 2, 3)       # v0 = z
+    # 3. w = z^2 <= 0.02944; degree-19 odd Taylor tail: 1/3 + w*(1/5 + ... + w*(1/19))
     asm.fmul_2d(1, 0, 0)       # v1 = w = z^2
-
-    # 3. Degree-19 odd Taylor tail: 1/3 + w*(1/5 + ... + w*(1/19))
     asm.orr_v16b(2, 21, 21)    # v2 = 1/19
     cur, nxt = 2, 3
     for coeff_reg in (22, 23, 24, 25, 26, 27, 28, 29):  # 1/17 .. 1/3
@@ -109,7 +110,6 @@ def emit_ln_2d_hoisted_inline(asm: Arm64Asm) -> None:
     asm.fmla_2d(0, 1, cur)     # v0 = ln(m)
 
     # 5. ln(x) = ln(m) + k * LN2_LO + k * LN2_HI
-    asm.scvtf_2d(4, 4)         # v4 = (double)k
     asm.fmla_2d(0, 4, 20)      # + k * LN2_LO
     asm.fmla_2d(0, 4, 19)      # + k * LN2_HI
 

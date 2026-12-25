@@ -97,7 +97,7 @@ static inline uint64_t ticks_to_ns(uint64_t ticks, uint64_t freq) {
     return (ticks / freq) * 1000000000ULL + ((ticks % freq) * 1000000000ULL) / freq;
 }
 
-static inline float64x2_t neon_ln_2d(float64x2_t x) {
+static inline __attribute__((always_inline)) float64x2_t neon_ln_2d(float64x2_t x) {
     const int64x2_t magic = vdupq_n_s64(0x3FE6A09E667F3BCDLL);
     const int64x2_t mask = vdupq_n_s64(0x000FFFFFFFFFFFFFLL);
     const float64x2_t one = vdupq_n_f64(1.0);
@@ -181,16 +181,16 @@ static void write_all_checked_or_exit(
     if (close(fd) != 0) exit(5);
 }
 
-static inline uint32_t ht_find_or_insert(
-    HashSlot *ht,
+static inline __attribute__((always_inline)) uint32_t ht_find_or_insert(
+    HashSlot * restrict ht,
     uint64_t mask,
     unsigned shift,
     uint64_t key,
-    uint32_t *pair_ids_out,
-    uint64_t *P_ptr
+    uint32_t * restrict pair_ids_out,
+    uint64_t * restrict P_ptr
 ) {
     uint64_t h = (key ^ (key >> 32)) * 0x9E3779B97F4A7C15ULL;
-    uint64_t slot = (h >> shift) & mask;
+    uint64_t slot = h >> shift;
     for (;;) {
         uint64_t k = ht[slot].key;
         if (k == key) {
@@ -207,6 +207,248 @@ static inline uint32_t ht_find_or_insert(
         }
         slot = (slot + 1ULL) & mask;
     }
+}
+
+static void run_screen_neon(
+    uint64_t H,
+    uint64_t Z,
+    uint64_t M,
+    uint64_t C,
+    uint64_t hosp_stride,
+    uint64_t pair_stride,
+    uint64_t ht_mask,
+    unsigned ht_shift,
+    double wtp_thresh_pct,
+    double hhi_post_thresh,
+    double dhhi_thresh,
+    const double * restrict s_cap,
+    const uint32_t * restrict zip_off,
+    const uint32_t * restrict row_hosp,
+    const double * restrict row_cases,
+    double * restrict row_N,
+    double * restrict row_s,
+    double * restrict hosp_hhi_num,
+    double * restrict hosp_out,
+    HashSlot * restrict ht,
+    uint32_t * restrict pair_ids,
+    uint64_t * restrict pair_flags,
+    double * restrict pair_out,
+    uint64_t * restrict out_P,
+    uint64_t * restrict out_n_ftc,
+    uint64_t * restrict out_n_wtp,
+    uint64_t * restrict out_n_both,
+    uint64_t * restrict out_n_mono_zips,
+    double * restrict out_total_discharges
+) {
+    const float64x2_t v_one = vdupq_n_f64(1.0);
+    const float64x2_t v_20k = vdupq_n_f64(20000.0);
+
+    /* Pass 1A: ZIP totals, shares, ZIP HHI, hospital Q_h and HHI_num_h */
+    double total_discharges = 0.0;
+    uint64_t n_mono_zips = 0;
+    for (uint64_t z = 0; z < Z; z++) {
+        uint32_t s0 = zip_off[z];
+        uint32_t s1 = zip_off[z + 1U];
+        if (s1 - s0 == 1U) n_mono_zips++;
+        float64x2_t v_Nacc = vdupq_n_f64(0.0);
+        uint32_t m = s0;
+        for (; m + 1U < s1; m += 2U) {
+            v_Nacc = vaddq_f64(v_Nacc, vld1q_f64(row_cases + m));
+        }
+        double N_z = vaddvq_f64(v_Nacc);
+        if (m < s1) N_z += row_cases[m];
+        total_discharges += N_z;
+
+        double inv_N = 1.0 / N_z;
+        float64x2_t v_Nz = vdupq_n_f64(N_z);
+        float64x2_t v_invN = vdupq_n_f64(inv_N);
+        float64x2_t v_s2 = vdupq_n_f64(0.0);
+        m = s0;
+        for (; m + 1U < s1; m += 2U) {
+            float64x2_t vq = vld1q_f64(row_cases + m);
+            float64x2_t vs = vmulq_f64(vq, v_invN);
+            vst1q_f64(row_N + m, v_Nz);
+            vst1q_f64(row_s + m, vs);
+            v_s2 = vfmaq_f64(v_s2, vs, vs);
+        }
+        double sum_s2 = vaddvq_f64(v_s2);
+        if (m < s1) {
+            double s = row_cases[m] * inv_N;
+            row_N[m] = N_z;
+            row_s[m] = s;
+            sum_s2 += s * s;
+        }
+        double hhi_z = 10000.0 * sum_s2;
+        for (m = s0; m < s1; m++) {
+            uint32_t h = row_hosp[m];
+            double q = row_cases[m];
+            hosp_out[h * hosp_stride + 0ULL] += q;
+            hosp_hhi_num[h] += q * hhi_z;
+        }
+    }
+    for (uint64_t h = 0; h < H; h++) {
+        double qh = hosp_out[h * hosp_stride + 0ULL];
+        hosp_out[h * hosp_stride + 1ULL] = (qh > 0.0) ? (hosp_hhi_num[h] / qh) : 0.0;
+    }
+
+    /* Pass 1B: Vectorized 2-wide NEON Standalone Hospital WTP across all C caps */
+    for (uint64_t c = 0; c < C; c++) {
+        float64x2_t v_sc = vdupq_n_f64(s_cap[c]);
+        double * restrict hosp_wtp = hosp_out + 2ULL + c;
+        uint64_t m = 0;
+        for (; m + 1ULL < M; m += 2ULL) {
+            float64x2_t vs = vld1q_f64(row_s + m);
+            float64x2_t vN = vld1q_f64(row_N + m);
+            float64x2_t vseff = vminq_f64(vs, v_sc);
+            float64x2_t vln = neon_ln_2d(vsubq_f64(v_one, vseff));
+            float64x2_t vwtp = vnegq_f64(vmulq_f64(vN, vln));
+            hosp_wtp[row_hosp[m] * hosp_stride] += vgetq_lane_f64(vwtp, 0);
+            hosp_wtp[row_hosp[m + 1ULL] * hosp_stride] += vgetq_lane_f64(vwtp, 1);
+        }
+        if (m < M) {
+            double sc = s_cap[c];
+            double seff = (row_s[m] < sc) ? row_s[m] : sc;
+            float64x2_t vx = {1.0 - seff, 1.0};
+            double ln0 = vgetq_lane_f64(neon_ln_2d(vx), 0);
+            hosp_wtp[row_hosp[m] * hosp_stride] += -row_N[m] * ln0;
+        }
+    }
+
+    /* Pass 2A: All-overlapping-pairs ZIP-by-ZIP co-occurrence 2-wide NEON sweep */
+    uint64_t P = 0;
+    for (uint64_t z = 0; z < Z; z++) {
+        uint32_t s0 = zip_off[z];
+        uint32_t s1 = zip_off[z + 1U];
+        if (s1 - s0 < 2U) continue;
+        double N_z = row_N[s0];
+        double neg_N = -N_z;
+        float64x2_t v_Nz = vdupq_n_f64(N_z);
+        float64x2_t v_negN = vdupq_n_f64(neg_N);
+
+        for (uint32_t i = s0; i + 1U < s1; i++) {
+            uint32_t a = row_hosp[i];
+            double qa = row_cases[i];
+            double sa = row_s[i];
+            double inv_1msa = 1.0 / (1.0 - sa);
+            uint64_t key_hi = ((uint64_t)a) << 32;
+
+            float64x2_t v_qa = vdupq_n_f64(qa);
+            float64x2_t v_sa = vdupq_n_f64(sa);
+            float64x2_t v_inv1msa = vdupq_n_f64(inv_1msa);
+
+            uint32_t j = i + 1U;
+            for (; j + 1U < s1; j += 2U) {
+                uint32_t b0 = row_hosp[j];
+                uint32_t b1 = row_hosp[j + 1U];
+                uint32_t pid0 = ht_find_or_insert(ht, ht_mask, ht_shift, key_hi | (uint64_t)b0, pair_ids, &P);
+                uint32_t pid1 = ht_find_or_insert(ht, ht_mask, ht_shift, key_hi | (uint64_t)b1, pair_ids, &P);
+                /* b0 < b1 within each ZIP guarantees pid0 != pid1 -> po0 and po1 are strictly disjoint */
+                double * restrict po0 = pair_out + (uint64_t)pid0 * pair_stride;
+                double * restrict po1 = pair_out + (uint64_t)pid1 * pair_stride;
+
+                float64x2_t v_qb = vld1q_f64(row_cases + j);
+                float64x2_t v_sb = vld1q_f64(row_s + j);
+                float64x2_t v_prod = vmulq_f64(v_sa, v_sb);
+                float64x2_t v_Nprod = vmulq_f64(v_Nz, v_prod);
+                float64x2_t v_dab = vmulq_f64(v_Nprod, v_inv1msa);
+                float64x2_t v_dba = vdivq_f64(v_Nprod, vsubq_f64(v_one, v_sb));
+                float64x2_t v_dhhi = vmulq_f64(vaddq_f64(v_qa, v_qb), vmulq_f64(v_20k, v_prod));
+
+                float64x2_t v_d0 = vzip1q_f64(v_dab, v_dba);
+                float64x2_t v_d1 = vzip2q_f64(v_dab, v_dba);
+                vst1q_f64(po0, vaddq_f64(vld1q_f64(po0), v_d0));
+                vst1q_f64(po1, vaddq_f64(vld1q_f64(po1), v_d1));
+                po0[3] += vgetq_lane_f64(v_dhhi, 0);
+                po1[3] += vgetq_lane_f64(v_dhhi, 1);
+                po0[5] += 1.0;
+                po1[5] += 1.0;
+
+                float64x2_t v_sum = vaddq_f64(v_sa, v_sb);
+                for (uint64_t c = 0; c < C; c++) {
+                    float64x2_t v_sc = vdupq_n_f64(s_cap[c]);
+                    float64x2_t v_sum_eff = vminq_f64(v_sum, v_sc);
+                    float64x2_t v_sa_eff = vminq_f64(v_sa, v_sc);
+                    float64x2_t v_sb_eff = vminq_f64(v_sb, v_sc);
+                    float64x2_t v_num = vsubq_f64(v_one, v_sum_eff);
+                    float64x2_t v_den = vmulq_f64(vsubq_f64(v_one, v_sa_eff), vsubq_f64(v_one, v_sb_eff));
+                    float64x2_t v_dw = vmulq_f64(v_negN, neon_ln_2d(vdivq_f64(v_num, v_den)));
+                    po0[6ULL + c] += vgetq_lane_f64(v_dw, 0);
+                    po1[6ULL + c] += vgetq_lane_f64(v_dw, 1);
+                }
+            }
+            if (j < s1) {
+                uint32_t b = row_hosp[j];
+                uint32_t pid = ht_find_or_insert(ht, ht_mask, ht_shift, key_hi | (uint64_t)b, pair_ids, &P);
+                double * restrict po = pair_out + (uint64_t)pid * pair_stride;
+
+                double qb = row_cases[j];
+                double sb = row_s[j];
+                double prod = sa * sb;
+                double N_prod = N_z * prod;
+                po[0] += N_prod * inv_1msa;
+                po[1] += N_prod / (1.0 - sb);
+                po[3] += (qa + qb) * (20000.0 * prod);
+                po[5] += 1.0;
+
+                double sum_s = sa + sb;
+                for (uint64_t c = 0; c < C; c++) {
+                    double sc = s_cap[c];
+                    double sum_eff = (sum_s < sc) ? sum_s : sc;
+                    double sa_eff = (sa < sc) ? sa : sc;
+                    double sb_eff = (sb < sc) ? sb : sc;
+                    double ratio = (1.0 - sum_eff) / ((1.0 - sa_eff) * (1.0 - sb_eff));
+                    float64x2_t vx = {ratio, 1.0};
+                    po[6ULL + c] += neg_N * vgetq_lane_f64(neon_ln_2d(vx), 0);
+                }
+            }
+        }
+    }
+
+    /* Pass 2B: Finalize all P pairs + FTC/DOJ 2023 Merger Guidelines screening flags */
+    uint64_t n_ftc = 0;
+    uint64_t n_wtp = 0;
+    uint64_t n_both = 0;
+    uint64_t c_ref = (C > 1ULL) ? 1ULL : 0ULL;
+
+    for (uint64_t p = 0; p < P; p++) {
+        uint32_t a = pair_ids[2ULL * p];
+        uint32_t b = pair_ids[2ULL * p + 1ULL];
+        const double * restrict ha = hosp_out + (uint64_t)a * hosp_stride;
+        const double * restrict hb = hosp_out + (uint64_t)b * hosp_stride;
+        double * restrict po = pair_out + p * pair_stride;
+
+        double Qa = ha[0];
+        double Qb = hb[0];
+        double Qab = Qa + Qb;
+        po[0] /= Qa;
+        po[1] /= Qb;
+        double pre_hhi = (hosp_hhi_num[a] + hosp_hhi_num[b]) / Qab;
+        double dhhi = po[3] / Qab;
+        double post_hhi = pre_hhi + dhhi;
+        po[2] = pre_hhi;
+        po[3] = dhhi;
+        po[4] = post_hhi;
+
+        for (uint64_t c = 0; c < C; c++) {
+            double denom_wtp = ha[2ULL + c] + hb[2ULL + c];
+            po[6ULL + C + c] = (denom_wtp > 0.0) ? (100.0 * po[6ULL + c] / denom_wtp) : 0.0;
+        }
+
+        uint64_t f_ftc = (post_hhi > hhi_post_thresh && dhhi > dhhi_thresh) ? 1ULL : 0ULL;
+        uint64_t f_wtp = (po[6ULL + C + c_ref] >= wtp_thresh_pct) ? 1ULL : 0ULL;
+        uint64_t f_both = (f_ftc & f_wtp);
+        n_ftc += f_ftc;
+        n_wtp += f_wtp;
+        n_both += f_both;
+        pair_flags[p] = f_ftc | (f_wtp << 1) | (f_both << 2);
+    }
+
+    *out_P = P;
+    *out_n_ftc = n_ftc;
+    *out_n_wtp = n_wtp;
+    *out_n_both = n_both;
+    *out_n_mono_zips = n_mono_zips;
+    *out_total_discharges = total_discharges;
 }
 
 int main(int argc, char **argv) {
@@ -369,209 +611,45 @@ int main(int argc, char **argv) {
     double *pair_out = (double *)alloc_anon((P_cap > 0 ? P_cap : 1ULL) * pair_stride * sizeof(double));
 
     /* ================= TIMED COMPUTE REGION ================= */
-    uint64_t t0 = read_ticks();
-
-    const float64x2_t v_one = vdupq_n_f64(1.0);
-    const float64x2_t v_20k = vdupq_n_f64(20000.0);
-
-    /* Pass 1A: ZIP totals, shares, ZIP HHI, hospital Q_h and HHI_num_h */
-    double total_discharges = 0.0;
-    uint64_t n_mono_zips = 0;
-    for (uint64_t z = 0; z < Z; z++) {
-        uint32_t s0 = zip_off[z];
-        uint32_t s1 = zip_off[z + 1U];
-        if (s1 - s0 == 1U) n_mono_zips++;
-        float64x2_t v_Nacc = vdupq_n_f64(0.0);
-        uint32_t m = s0;
-        for (; m + 1U < s1; m += 2U) {
-            v_Nacc = vaddq_f64(v_Nacc, vld1q_f64(row_cases + m));
-        }
-        double N_z = vaddvq_f64(v_Nacc);
-        if (m < s1) N_z += row_cases[m];
-        total_discharges += N_z;
-
-        double inv_N = 1.0 / N_z;
-        float64x2_t v_Nz = vdupq_n_f64(N_z);
-        float64x2_t v_invN = vdupq_n_f64(inv_N);
-        float64x2_t v_s2 = vdupq_n_f64(0.0);
-        m = s0;
-        for (; m + 1U < s1; m += 2U) {
-            float64x2_t vq = vld1q_f64(row_cases + m);
-            float64x2_t vs = vmulq_f64(vq, v_invN);
-            vst1q_f64(row_N + m, v_Nz);
-            vst1q_f64(row_s + m, vs);
-            v_s2 = vfmaq_f64(v_s2, vs, vs);
-        }
-        double sum_s2 = vaddvq_f64(v_s2);
-        if (m < s1) {
-            double s = row_cases[m] * inv_N;
-            row_N[m] = N_z;
-            row_s[m] = s;
-            sum_s2 += s * s;
-        }
-        double hhi_z = 10000.0 * sum_s2;
-        for (m = s0; m < s1; m++) {
-            uint32_t h = row_hosp[m];
-            double q = row_cases[m];
-            hosp_out[h * hosp_stride + 0ULL] += q;
-            hosp_hhi_num[h] += q * hhi_z;
-        }
-    }
-    for (uint64_t h = 0; h < H; h++) {
-        double qh = hosp_out[h * hosp_stride + 0ULL];
-        hosp_out[h * hosp_stride + 1ULL] = (qh > 0.0) ? (hosp_hhi_num[h] / qh) : 0.0;
-    }
-
-    /* Pass 1B: Vectorized 2-wide NEON Standalone Hospital WTP across all C caps */
-    for (uint64_t c = 0; c < C; c++) {
-        float64x2_t v_sc = vdupq_n_f64(s_cap[c]);
-        uint64_t m = 0;
-        for (; m + 1ULL < M; m += 2ULL) {
-            float64x2_t vs = vld1q_f64(row_s + m);
-            float64x2_t vN = vld1q_f64(row_N + m);
-            float64x2_t vseff = vminq_f64(vs, v_sc);
-            float64x2_t vln = neon_ln_2d(vsubq_f64(v_one, vseff));
-            float64x2_t vwtp = vnegq_f64(vmulq_f64(vN, vln));
-            hosp_out[row_hosp[m] * hosp_stride + 2ULL + c] += vgetq_lane_f64(vwtp, 0);
-            hosp_out[row_hosp[m + 1ULL] * hosp_stride + 2ULL + c] += vgetq_lane_f64(vwtp, 1);
-        }
-        if (m < M) {
-            double sc = s_cap[c];
-            double seff = (row_s[m] < sc) ? row_s[m] : sc;
-            float64x2_t vx = {1.0 - seff, 1.0};
-            double ln0 = vgetq_lane_f64(neon_ln_2d(vx), 0);
-            hosp_out[row_hosp[m] * hosp_stride + 2ULL + c] += -row_N[m] * ln0;
-        }
-    }
-
-    /* Pass 2A: All-overlapping-pairs ZIP-by-ZIP co-occurrence 2-wide NEON sweep */
     uint64_t P = 0;
-    for (uint64_t z = 0; z < Z; z++) {
-        uint32_t s0 = zip_off[z];
-        uint32_t s1 = zip_off[z + 1U];
-        if (s1 - s0 < 2U) continue;
-        double N_z = row_N[s0];
-        double neg_N = -N_z;
-        float64x2_t v_Nz = vdupq_n_f64(N_z);
-        float64x2_t v_negN = vdupq_n_f64(neg_N);
-
-        for (uint32_t i = s0; i + 1U < s1; i++) {
-            uint32_t a = row_hosp[i];
-            double qa = row_cases[i];
-            double sa = row_s[i];
-            double inv_1msa = 1.0 / (1.0 - sa);
-            uint64_t key_hi = ((uint64_t)a) << 32;
-
-            float64x2_t v_qa = vdupq_n_f64(qa);
-            float64x2_t v_sa = vdupq_n_f64(sa);
-            float64x2_t v_inv1msa = vdupq_n_f64(inv_1msa);
-
-            uint32_t j = i + 1U;
-            for (; j + 1U < s1; j += 2U) {
-                uint32_t b0 = row_hosp[j];
-                uint32_t b1 = row_hosp[j + 1U];
-                uint32_t pid0 = ht_find_or_insert(ht, ht_mask, ht_shift, key_hi | (uint64_t)b0, pair_ids, &P);
-                uint32_t pid1 = ht_find_or_insert(ht, ht_mask, ht_shift, key_hi | (uint64_t)b1, pair_ids, &P);
-                double *po0 = pair_out + (uint64_t)pid0 * pair_stride;
-                double *po1 = pair_out + (uint64_t)pid1 * pair_stride;
-
-                float64x2_t v_qb = vld1q_f64(row_cases + j);
-                float64x2_t v_sb = vld1q_f64(row_s + j);
-                float64x2_t v_prod = vmulq_f64(v_sa, v_sb);
-                float64x2_t v_Nprod = vmulq_f64(v_Nz, v_prod);
-                float64x2_t v_dab = vmulq_f64(v_Nprod, v_inv1msa);
-                float64x2_t v_dba = vdivq_f64(v_Nprod, vsubq_f64(v_one, v_sb));
-                float64x2_t v_dhhi = vmulq_f64(vaddq_f64(v_qa, v_qb), vmulq_f64(v_20k, v_prod));
-
-                po0[0] += vgetq_lane_f64(v_dab, 0);
-                po1[0] += vgetq_lane_f64(v_dab, 1);
-                po0[1] += vgetq_lane_f64(v_dba, 0);
-                po1[1] += vgetq_lane_f64(v_dba, 1);
-                po0[3] += vgetq_lane_f64(v_dhhi, 0);
-                po1[3] += vgetq_lane_f64(v_dhhi, 1);
-                po0[5] += 1.0;
-                po1[5] += 1.0;
-
-                float64x2_t v_sum = vaddq_f64(v_sa, v_sb);
-                for (uint64_t c = 0; c < C; c++) {
-                    float64x2_t v_sc = vdupq_n_f64(s_cap[c]);
-                    float64x2_t v_sum_eff = vminq_f64(v_sum, v_sc);
-                    float64x2_t v_sa_eff = vminq_f64(v_sa, v_sc);
-                    float64x2_t v_sb_eff = vminq_f64(v_sb, v_sc);
-                    float64x2_t v_num = vsubq_f64(v_one, v_sum_eff);
-                    float64x2_t v_den = vmulq_f64(vsubq_f64(v_one, v_sa_eff), vsubq_f64(v_one, v_sb_eff));
-                    float64x2_t v_dw = vmulq_f64(v_negN, neon_ln_2d(vdivq_f64(v_num, v_den)));
-                    po0[6ULL + c] += vgetq_lane_f64(v_dw, 0);
-                    po1[6ULL + c] += vgetq_lane_f64(v_dw, 1);
-                }
-            }
-            if (j < s1) {
-                uint32_t b = row_hosp[j];
-                uint32_t pid = ht_find_or_insert(ht, ht_mask, ht_shift, key_hi | (uint64_t)b, pair_ids, &P);
-                double *po = pair_out + (uint64_t)pid * pair_stride;
-
-                double qb = row_cases[j];
-                double sb = row_s[j];
-                double prod = sa * sb;
-                double N_prod = N_z * prod;
-                po[0] += N_prod * inv_1msa;
-                po[1] += N_prod / (1.0 - sb);
-                po[3] += (qa + qb) * (20000.0 * prod);
-                po[5] += 1.0;
-
-                double sum_s = sa + sb;
-                for (uint64_t c = 0; c < C; c++) {
-                    double sc = s_cap[c];
-                    double sum_eff = (sum_s < sc) ? sum_s : sc;
-                    double sa_eff = (sa < sc) ? sa : sc;
-                    double sb_eff = (sb < sc) ? sb : sc;
-                    double ratio = (1.0 - sum_eff) / ((1.0 - sa_eff) * (1.0 - sb_eff));
-                    float64x2_t vx = {ratio, 1.0};
-                    po[6ULL + c] += neg_N * vgetq_lane_f64(neon_ln_2d(vx), 0);
-                }
-            }
-        }
-    }
-
-    /* Pass 2B: Finalize all P pairs + FTC/DOJ 2023 Merger Guidelines screening flags */
     uint64_t n_ftc = 0;
     uint64_t n_wtp = 0;
     uint64_t n_both = 0;
-    uint64_t c_ref = (C > 1ULL) ? 1ULL : 0ULL;
+    uint64_t n_mono_zips = 0;
+    double total_discharges = 0.0;
 
-    for (uint64_t p = 0; p < P; p++) {
-        uint32_t a = pair_ids[2ULL * p];
-        uint32_t b = pair_ids[2ULL * p + 1ULL];
-        double *ha = hosp_out + (uint64_t)a * hosp_stride;
-        double *hb = hosp_out + (uint64_t)b * hosp_stride;
-        double *po = pair_out + p * pair_stride;
-
-        double Qa = ha[0];
-        double Qb = hb[0];
-        double Qab = Qa + Qb;
-        po[0] /= Qa;
-        po[1] /= Qb;
-        double pre_hhi = (hosp_hhi_num[a] + hosp_hhi_num[b]) / Qab;
-        double dhhi = po[3] / Qab;
-        double post_hhi = pre_hhi + dhhi;
-        po[2] = pre_hhi;
-        po[3] = dhhi;
-        po[4] = post_hhi;
-
-        for (uint64_t c = 0; c < C; c++) {
-            double denom_wtp = ha[2ULL + c] + hb[2ULL + c];
-            po[6ULL + C + c] = (denom_wtp > 0.0) ? (100.0 * po[6ULL + c] / denom_wtp) : 0.0;
-        }
-
-        uint64_t f_ftc = (post_hhi > hdr.hhi_post_thresh && dhhi > hdr.dhhi_thresh) ? 1ULL : 0ULL;
-        uint64_t f_wtp = (po[6ULL + C + c_ref] >= hdr.wtp_thresh_pct) ? 1ULL : 0ULL;
-        uint64_t f_both = (f_ftc & f_wtp);
-        n_ftc += f_ftc;
-        n_wtp += f_wtp;
-        n_both += f_both;
-        pair_flags[p] = f_ftc | (f_wtp << 1) | (f_both << 2);
-    }
-
+    uint64_t t0 = read_ticks();
+    run_screen_neon(
+        H,
+        Z,
+        M,
+        C,
+        hosp_stride,
+        pair_stride,
+        ht_mask,
+        ht_shift,
+        hdr.wtp_thresh_pct,
+        hdr.hhi_post_thresh,
+        hdr.dhhi_thresh,
+        s_cap,
+        zip_off,
+        row_hosp,
+        row_cases,
+        row_N,
+        row_s,
+        hosp_hhi_num,
+        hosp_out,
+        ht,
+        pair_ids,
+        pair_flags,
+        pair_out,
+        &P,
+        &n_ftc,
+        &n_wtp,
+        &n_both,
+        &n_mono_zips,
+        &total_discharges
+    );
     uint64_t t1 = read_ticks();
     uint64_t ticks = t1 - t0;
     /* ================= END TIMED COMPUTE REGION ================= */

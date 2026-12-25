@@ -192,18 +192,28 @@ def _format_pair_label(rec: dict, sep: str = "+\n") -> str:
     return f"{a} {sep}{b} ({st})"
 
 
-def run_benchmarks_and_plot(reps: int = 7) -> dict:
+def run_benchmarks_and_plot(reps: int = 12) -> dict:
     hospitals, arr = load_cms_hsaf_arrays(ROOT)
     H, Z, M = int(arr["H"]), int(arr["Z"]), int(arr["M"])
     zip_off = arr["zip_off"]
     row_hosp = arr["row_hosp"]
     row_cases = arr["row_cases"]
 
-    all_engines = [
-        ("arm64", BIN_ARM64),
-        ("neon_c", BIN_NEON_C),
-        ("scalar_c", BIN_SCALAR_C),
-        ("python", None),
+    engine_map: dict[str, pathlib.Path | None] = {
+        "arm64": BIN_ARM64,
+        "neon_c": BIN_NEON_C,
+        "scalar_c": BIN_SCALAR_C,
+        "python": None,
+    }
+    # Full S_3 permutation schedule over the 3 native engines (with Python trailing each round)
+    # so every native engine equally often follows Python's large NumPy allocation (zero carry-over bias).
+    s3_orders = [
+        ("arm64", "neon_c", "scalar_c", "python"),
+        ("neon_c", "arm64", "scalar_c", "python"),
+        ("scalar_c", "arm64", "neon_c", "python"),
+        ("scalar_c", "neon_c", "arm64", "python"),
+        ("arm64", "scalar_c", "neon_c", "python"),
+        ("neon_c", "scalar_c", "arm64", "python"),
     ]
 
     with tempfile.TemporaryDirectory() as td_str:
@@ -222,14 +232,14 @@ def run_benchmarks_and_plot(reps: int = 7) -> dict:
 
         # Warmup (1 round excluded from timing)
         print("Warming up all 4 engines...")
-        for name, exe in all_engines:
+        for name, exe in engine_map.items():
             if exe is not None:
                 _run_native(exe, inp, td / f"warm_{name}.bin")
             else:
                 run_python_oracle(H, zip_off, row_hosp, row_cases)
 
-        # Rotated interleaved equal-rep benchmark rounds (cyclic order rotation per round)
-        print(f"Benchmarking CMS HSAF 2025 full nationwide merger screen (reps={reps}, rotated order)...")
+        # Balanced S_3 interleaved equal-rep benchmark rounds (cancels post-Python cache carry-over)
+        print(f"Benchmarking CMS HSAF 2025 full nationwide merger screen (reps={reps}, balanced S_3 order)...")
         times_ms: dict[str, list[float]] = {k: [] for k in ("arm64", "neon_c", "scalar_c", "python")}
         ticks_rec: dict[str, list[int]] = {k: [] for k in ("arm64", "neon_c", "scalar_c")}
         cntfrq_rec: dict[str, int] = {}
@@ -237,10 +247,10 @@ def run_benchmarks_and_plot(reps: int = 7) -> dict:
         last_res: dict[str, dict] = {}
 
         for r in range(reps):
-            shift = r % len(all_engines)
-            order = all_engines[shift:] + all_engines[:shift]
-            round_orders.append([name for name, _ in order])
-            for name, exe in order:
+            order_names = list(s3_orders[r % len(s3_orders)])
+            round_orders.append(order_names)
+            for name in order_names:
+                exe = engine_map[name]
                 if exe is not None:
                     res = _run_native(exe, inp, td / f"run_{name}_{r}.bin")
                     times_ms[name].append(res["elapsed_ms"])
@@ -475,7 +485,7 @@ def run_benchmarks_and_plot(reps: int = 7) -> dict:
         },
         "benchmarks": {
             "reps": reps,
-            "order_protocol": "cyclic_rotation_per_round",
+            "order_protocol": "balanced_s3_permutations_per_round",
             "round_orders": round_orders,
             "timing_scope_note": "Native binaries exclude open/mmap, validation, and MAP_ANON workspace allocations from CNTVCT_EL0 timing; Python/NumPy allocates intermediate arrays inside perf_counter_ns. Scalar-C calls libm log() while ARM64 and NEON-C use identical degree-19 branch-free ln_2d.",
             "workload": f"CMS HSAF 2025 Nationwide Screen ({H:,} hospitals, {Z:,} ZIPs, {P_val:,} pairs, {E_val:,} co-occ x {len(DEFAULT_SCAPS)} caps)",
@@ -725,4 +735,4 @@ def render_benchmark_chart(
 
 
 if __name__ == "__main__":
-    run_benchmarks_and_plot(reps=7)
+    run_benchmarks_and_plot(reps=12)

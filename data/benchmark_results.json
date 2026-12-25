@@ -1,12 +1,12 @@
 {
   "schema_version": 2,
-  "generated_utc": "2026-12-24T15:21:29Z",
+  "generated_utc": "2026-12-25T14:05:04Z",
   "environment": {
-    "cpu": "Apple M5",
+    "cpu": "Apple M5 Max",
     "os": "macOS 27.3.1",
     "arch": "arm64",
-    "clang": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
-    "python": "3.14.4"
+    "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+    "python": "3.13.18"
   },
   "dataset": {
     "source": "CMS Hospital Service Area (CY 2025, Medicare FFS + Medicare Advantage) + CMS Hospital General Information (Oct 2026)",
@@ -32,32 +32,32 @@
     "arm64": {
       "path": "dist/hospwtp_arm64",
       "bytes": 16634,
-      "instructions": 1524,
-      "neon_2d_opcodes": 117,
-      "neon_2d_fp64_arith": 85,
-      "neon_2d_int_perm": 32,
+      "instructions": 1532,
+      "neon_2d_opcodes": 152,
+      "neon_2d_fp64_arith": 107,
+      "neon_2d_int_perm": 45,
       "dylib_load_commands": [
         "/usr/lib/libSystem.B.dylib"
       ],
-      "sha256": "ce6b21e3b6e891653a27971354eae877523769ee66335dec9a88c5824453802e",
+      "sha256": "cd0c7f43214bab796a7b5915050819d6d796415cdd6f9da06b06b1c279b4db5a",
       "cntfrq_hz": 24000000
     },
     "neon_c": {
       "path": "build/hospwtp_c_simd",
-      "bytes": 34672,
-      "sha256": "c63eed67abdc042b6300a8caacaab80bde2860d5ecf0c51bfd4da65d12fb772a",
+      "bytes": 34640,
+      "sha256": "d73f1dac7fc9eae5d03a4cf0d78a96606512a4a976d04a7ad4ad3b6278bd830b",
       "cntfrq_hz": 1000000000
     },
     "scalar_c": {
       "path": "build/hospwtp_c",
       "bytes": 34632,
-      "sha256": "0d76b50bc1dc3e0d34758285e7c4c83a77eae9b7b66faa2e6a4fbb5f5a0818de",
+      "sha256": "b0173433f065ca1087357e62492eb25e8ce839532ee3a2266519b298d0c03c3f",
       "cntfrq_hz": 1000000000
     }
   },
   "benchmarks": {
-    "reps": 7,
-    "order_protocol": "cyclic_rotation_per_round",
+    "reps": 12,
+    "order_protocol": "balanced_s3_permutations_per_round",
     "round_orders": [
       [
         "arm64",
@@ -67,21 +67,33 @@
       ],
       [
         "neon_c",
-        "scalar_c",
-        "python",
-        "arm64"
-      ],
-      [
-        "scalar_c",
-        "python",
         "arm64",
-        "neon_c"
+        "scalar_c",
+        "python"
       ],
       [
-        "python",
+        "scalar_c",
         "arm64",
         "neon_c",
-        "scalar_c"
+        "python"
+      ],
+      [
+        "scalar_c",
+        "neon_c",
+        "arm64",
+        "python"
+      ],
+      [
+        "arm64",
+        "scalar_c",
+        "neon_c",
+        "python"
+      ],
+      [
+        "neon_c",
+        "scalar_c",
+        "arm64",
+        "python"
       ],
       [
         "arm64",
@@ -91,108 +103,161 @@
       ],
       [
         "neon_c",
+        "arm64",
         "scalar_c",
-        "python",
-        "arm64"
+        "python"
       ],
       [
         "scalar_c",
-        "python",
         "arm64",
-        "neon_c"
+        "neon_c",
+        "python"
+      ],
+      [
+        "scalar_c",
+        "neon_c",
+        "arm64",
+        "python"
+      ],
+      [
+        "arm64",
+        "scalar_c",
+        "neon_c",
+        "python"
+      ],
+      [
+        "neon_c",
+        "scalar_c",
+        "arm64",
+        "python"
       ]
     ],
     "timing_scope_note": "Native binaries exclude open/mmap, validation, and MAP_ANON workspace allocations from CNTVCT_EL0 timing; Python/NumPy allocates intermediate arrays inside perf_counter_ns. Scalar-C calls libm log() while ARM64 and NEON-C use identical degree-19 branch-free ln_2d.",
     "workload": "CMS HSAF 2025 Nationwide Screen (4,245 hospitals, 28,959 ZIPs, 48,413 pairs, 432,352 co-occ x 3 caps)",
     "rounds_ms": {
       "arm64": [
-        6.555083333333333,
-        6.519333333333333,
-        6.626541666666667,
-        7.427875,
-        7.227416666666667,
-        6.504083333333333,
-        6.773583333333333
+        5.826083333333333,
+        5.681666666666667,
+        5.526291666666667,
+        5.607791666666667,
+        5.694208333333333,
+        5.553083333333333,
+        5.787416666666667,
+        5.648333333333333,
+        5.937625,
+        5.628083333333333,
+        5.762666666666667,
+        5.685083333333333
       ],
       "neon_c": [
-        6.486018,
-        6.614672,
-        6.689558,
-        7.334009,
-        7.155863,
-        6.63219,
-        6.586338
+        5.508789,
+        5.84225,
+        5.682937,
+        5.546532,
+        5.373194,
+        5.576074,
+        5.47958,
+        5.547158,
+        5.619276,
+        5.612693,
+        5.793674,
+        5.699144
       ],
       "scalar_c": [
-        9.209558,
-        9.377021,
-        9.104423,
-        10.442886,
-        10.078343,
-        9.405598,
-        9.325796
+        8.288406,
+        8.364524,
+        8.475344,
+        8.406334,
+        8.4,
+        8.168502,
+        8.3424,
+        8.15311,
+        9.181541,
+        8.703069,
+        8.457536,
+        8.54013
       ],
       "python": [
-        191.308,
-        189.09775,
-        188.279041,
-        202.334958,
-        201.994583,
-        193.119,
-        202.800166
+        173.782459,
+        174.26375,
+        172.267625,
+        174.312041,
+        174.388209,
+        175.292667,
+        174.473333,
+        180.425875,
+        176.771792,
+        173.814292,
+        174.877083,
+        175.581542
       ]
     },
     "rounds_ticks": {
       "arm64": [
-        157322,
-        156464,
-        159037,
-        178269,
-        173458,
-        156098,
-        162566
+        139826,
+        136360,
+        132631,
+        134587,
+        136661,
+        133274,
+        138898,
+        135560,
+        142503,
+        135074,
+        138304,
+        136442
       ],
       "neon_c": [
-        6486018,
-        6614672,
-        6689558,
-        7334009,
-        7155863,
-        6632190,
-        6586338
+        5508789,
+        5842250,
+        5682937,
+        5546532,
+        5373194,
+        5576074,
+        5479580,
+        5547158,
+        5619276,
+        5612693,
+        5793674,
+        5699144
       ],
       "scalar_c": [
-        9209558,
-        9377021,
-        9104423,
-        10442886,
-        10078343,
-        9405598,
-        9325796
+        8288406,
+        8364524,
+        8475344,
+        8406334,
+        8400000,
+        8168502,
+        8342400,
+        8153110,
+        9181541,
+        8703069,
+        8457536,
+        8540130
       ]
     },
     "median_ms": {
-      "arm64": 6.626541666666667,
-      "neon_c": 6.63219,
-      "scalar_c": 9.377021,
-      "python": 193.119
+      "arm64": 5.683375,
+      "neon_c": 5.5943835,
+      "scalar_c": 8.403167,
+      "python": 174.430771
     },
     "min_ms": {
-      "arm64": 6.504083333333333,
-      "neon_c": 6.486018,
-      "scalar_c": 9.104423,
-      "python": 188.279041
+      "arm64": 5.526291666666667,
+      "neon_c": 5.373194,
+      "scalar_c": 8.15311,
+      "python": 172.267625
     },
     "throughput_coocc_per_sec": {
-      "arm64": 195736488.99312738,
-      "neon_c": 195569789.16466507,
-      "scalar_c": 138322821.2883388,
-      "python": 6716356.236310254
+      "arm64": 228219323.90524995,
+      "neon_c": 231849675.66131282,
+      "scalar_c": 154353233.72723642,
+      "python": 7435935.715723002
     },
     "speedup": {
-      "arm64_vs_neon_c": 1.0008523802637121,
-      "arm64_vs_scalar_c": 1.4150701031835358,
-      "arm64_vs_python": 29.143255971880755
+      "arm64_vs_neon_c": 0.98434178635054,
+      "arm64_vs_scalar_c": 1.478552268678382,
+      "arm64_vs_python": 30.69140625068731
     }
   },
   "parity": {
